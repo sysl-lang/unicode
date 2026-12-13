@@ -37,7 +37,18 @@ private unescape(s: string) -> Buf[u32]
                 else
                     out.push(v)
                 continue
-            out.push(k)
+            // ICU's `unescape` also reads the C control escapes.
+            val control = k match
+                0x61 -> 0x07u32
+                0x62 -> 0x08u32
+                0x74 -> 0x09u32
+                0x6E -> 0x0Au32
+                0x76 -> 0x0Bu32
+                0x66 -> 0x0Cu32
+                0x72 -> 0x0Du32
+                0x65 -> 0x1Bu32
+                _ -> k
+            out.push(control)
             i += 2
             continue
         out.push(c)
@@ -83,13 +94,12 @@ private struct IcuCounts
     locale: int
     reorder: int
     import_data: int
-    max_variable: int
 
 private run_icu(text: string) -> IcuCounts
     val lines = buf[string]()
     for line in text.lines() do lines.push(line)
 
-    var counts = IcuCounts(0, 0, 0, 0, 0, 0, 0)
+    var counts = IcuCounts(0, 0, 0, 0, 0, 0)
     var coll = tailor("", Cldr).unwrap()
     var skip = 0
     var name = ""
@@ -140,7 +150,7 @@ private run_icu(text: string) -> IcuCounts
                 elif t.starts_with("% reorder")
                     skip = 2
                 elif key == "maxVariable"
-                    skip = 4
+                    coll.options.max_variable = if value == "space" then Space elif value == "punct" then Punct elif value == "symbol" then Symbol else Currency
         elif t.starts_with("* compare")
             var prev = buf[u32]()
             var first = true
@@ -165,8 +175,6 @@ private run_icu(text: string) -> IcuCounts
                         counts.reorder += 1
                     elif skip == 3
                         counts.import_data += 1
-                    elif skip == 4
-                        counts.max_variable += 1
                     elif skip == 5
                         counts.refused += 1
                     elif line_holds(coll, rel, prev, s)
@@ -181,17 +189,23 @@ private run_icu(text: string) -> IcuCounts
     counts
 
 @test
+the_test_strings_unescape_as_icu_reads_them()
+    assert(unescape("\\t") == one_cp(0x09))
+    assert(unescape("\\r\\n\\a\\b\\v\\f\\e") == code_points("\r\n\u{7}\u{8}\u{B}\u{C}\u{1B}"))
+    assert(unescape("\\x20\\u0358\\U0001F600") == code_points(" \u{358}\u{1F600}"))
+    assert(unescape("\\uD83D\\uDE00") == one_cp(0x1F600))
+    assert(unescape("\\q\\\\") == code_points("q\\"))
+    assert(unescape("abc") == code_points("abc"))
+
+@test
 icu_collationtest_rules_blocks()
     val text = from_utf8(embed("../../../../tests/data/icu/collationtest.txt")).unwrap()
     val c = run_icu(text)
     println("collationtest.txt: passed", c.passed, "failed", c.failed, "refused", c.refused, "locale", c.locale,
-        "reorder", c.reorder, "import", c.import_data, "maxVariable", c.max_variable)
-    assert_eq(c.passed, 846)
+        "reorder", c.reorder, "import", c.import_data)
+    assert_eq(c.passed, 862)
     assert_eq(c.refused, 0)
     assert_eq(c.locale, 343)
     assert_eq(c.reorder, 36)
     assert_eq(c.import_data, 14)
-    assert_eq(c.max_variable, 5)
-    // TODO: bring to 0 when the known gaps are closed: the [first variable] and [first regular]
-    // group-boundary positions of ICU's root (10 lines), and ſ's secondary in ICU's root.
-    assert_eq(c.failed, 11)
+    assert_eq(c.failed, 0)

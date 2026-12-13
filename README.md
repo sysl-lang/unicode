@@ -4,12 +4,15 @@ Unicode algorithms and data for sysl, written in pure sysl. There is no C.
 
 - **Normalization (UAX #15) — complete.** NFC, NFD, NFKC and NFKD, the quick checks and
   `is_normalized`, conformant with the whole of `NormalizationTest.txt`.
-- **Collation (UTS #10) — the UCA over two roots, the DUCET and the CLDR root collation.** Sort
-  keys and comparison at strengths 1–4 and identical, with the four variable-weighting options,
-  French secondaries, case level, case first and numeric ordering, conformant with every line of
-  `CollationTest_NON_IGNORABLE.txt` and `CollationTest_SHIFTED.txt` over the DUCET and of CLDR's
-  `CollationTest_CLDR_NON_IGNORABLE.txt` and `CollationTest_CLDR_SHIFTED.txt` over the CLDR root.
-  Both roots' tables and their lookups are public too.
+- **Collation (UTS #10) — the UCA over two roots, the DUCET and the CLDR root collation as ICU
+  builds it from `FractionalUCA.txt`** (the root of every ICU collator, PostgreSQL's ICU
+  collations among them). Sort keys and comparison at strengths 1–4 and identical, with the four
+  variable-weighting options, `maxVariable`, French secondaries, case level, case first and
+  numeric ordering, conformant with every line of `CollationTest_NON_IGNORABLE.txt` and
+  `CollationTest_SHIFTED.txt` over the DUCET and of CLDR's `CollationTest_CLDR_NON_IGNORABLE.txt`
+  and `CollationTest_CLDR_SHIFTED.txt` over the CLDR root (see Tests for what is checked), and
+  LDML tailoring rules passing every rules block of ICU's `collationtest.txt` that needs no
+  locale data, `[import]` or `[reorder]`. Both roots' tables and their lookups are public too.
 
 *An independent sysl package for the Unicode Standard. It is not affiliated with or endorsed by
 Unicode, Inc.*
@@ -26,7 +29,8 @@ dependencies {
 |---|---|
 | Unicode Character Database | 18.0.0 |
 | UCA / DUCET (`allkeys.txt`) | 18.0.0 (UTS #10 revision 55) |
-| CLDR root collation (`allkeys_CLDR.txt`) | CLDR 49, UCA 18.0.0 |
+| CLDR root collation (ICU's `FractionalUCA.txt`) | CLDR 49, UCA 18.0.0 |
+| CLDR root in UCA form (`allkeys_CLDR.txt`, read only by the conformance tests) | CLDR 49, UCA 18.0.0 |
 
 `unicode_version`, `ducet_version` and `cldr_root_version` answer the versions the tables were
 generated from.
@@ -70,11 +74,13 @@ compare_keys(sort_key("a", opts).view(), sort_key("B", opts).view())  // -1
 | `unicode_version` | the UCD version of the tables |
 
 **`sh.sysl.unicode.collation`** — a collation element is a `u32` packed as
-`primary << 15 | secondary << 6 | tertiary << 1 | variable`.
+`primary << 15 | secondary << 6 | tertiary << 1 | upper`, the last bit set for an upper-case
+element with a primary. An element is variable when its primary lies in its root's variable range.
 
 | | |
 |---|---|
-| `element(p, s, t, variable)`, `primary(ce)`, `secondary(ce)`, `tertiary(ce)`, `is_variable(ce)` | build and read a packed element |
+| `element(p, s, t, upper)`, `primary(ce)`, `secondary(ce)`, `tertiary(ce)`, `is_upper(ce)` | build and read a packed element |
+| `is_variable(ce)` | whether a DUCET element is variable (its primary in `variable_low`..`variable_high`); `root_tables(root).is_variable(ce)` for either root |
 | `has_entry(cp)`, `elements(cp) -> Buf[u32]` | a code point's own DUCET mapping; empty when it has none |
 | `entry(cps) -> Option[Buf[u32]]` | the mapping DUCET gives a sequence as one entry, single or contraction |
 | `is_contraction_starter(cp)`, `contraction_root(cp)`, `contraction_child(node, cp)`, `has_children(node)`, `node_elements(node)`, `contraction(cps)` | the contraction trie, step by step, for longest and discontiguous matching |
@@ -87,9 +93,9 @@ The algorithm, in the same module:
 
 | | |
 |---|---|
-| `CollationOptions{root, strength, alternate, backwards_secondary, case_level, case_first, numeric}` | `root` is `Root.{Ducet, Cldr}`; `strength` 1–4, or `Identical` (5); `alternate` is `Alternate.{NonIgnorable, Shifted, Blanked, ShiftTrimmed}`; the rest are BCP 47's `kb`, `kc`, `kf` (`CaseFirst.{Off, Upper, Lower}`) and `kn` |
-| `collation_options()`, `cldr_options()` | the defaults over the DUCET and over the CLDR root: strength 3, non-ignorable, every option off |
-| `root_tables(root) -> RootTables` | either root's lookups as methods: `elements`, `has_entry`, `entry`, `contraction_root`, `contraction_child`, `has_children`, `node_elements`, `contraction`, `implicit_weights`, `implicit_elements`, `digit_value`, and its `version`, `variable_low`, `variable_high` |
+| `CollationOptions{root, strength, alternate, backwards_secondary, case_level, case_first, numeric, max_variable}` | `root` is `Root.{Ducet, Cldr}`; `strength` 1–4, or `Identical` (5); `alternate` is `Alternate.{NonIgnorable, Shifted, Blanked, ShiftTrimmed}`; then BCP 47's `kb`, `kc`, `kf` (`CaseFirst.{Off, Upper, Lower}`), `kn` and `kv`: `max_variable` is `MaxVariable.{Default, Space, Punct, Symbol, Currency}`, the last group `alternate` treats as variable |
+| `collation_options()`, `cldr_options()` | the defaults over the DUCET and over the CLDR root: strength 3, non-ignorable, every option off, `max_variable` `Default` (DUCET's `*` elements; the CLDR root's spaces and punctuation, the same as `Punct`) |
+| `root_tables(root) -> RootTables` | either root's lookups as methods: `elements`, `has_entry`, `entry`, `contraction_root`, `contraction_child`, `has_children`, `node_elements`, `contraction`, `implicit_weights`, `implicit_elements`, `digit_value`, `is_variable`, and its `version`, `variable_low`, `variable_high`, `common_tertiary` |
 | `digit_value(cp) -> int` | the value of a decimal digit (General Category Nd), or -1 |
 | `sort_key(s, options) -> Buf[u8]`, `sort_key_code_points(cps, options)` | the sort key; the code point form also takes lone surrogates, weighed as unassigned code points |
 | `compare(a, b, options) -> int`, `compare_code_points(a, b, options)` | -1, 0 or 1, found level by level and stopping at the first difference, without building keys; always the sign `compare_keys` gives the two keys |
@@ -137,15 +143,17 @@ A key is the weights of each level in turn — 1, 2, the case level (only with `
 U+FFFE as the single unit `0001`) — each non-zero weight written as a 16-bit
 big-endian unit, with the unit `0000` between levels. No weight is zero, so `memcmp` of two keys is
 the collation order, and a string sorts before any string it is a level-wise prefix of. At strengths
-3 and 4 the key is unit for unit the bracketed key the conformance files print.
+3 and 4 a DUCET key is unit for unit the bracketed key the conformance files print; a CLDR root key
+orders the same but carries the mapped weights.
 
-**U+FFFE, the merge separator**, has the lowest primary of either root, so a string of fields joined by
+**U+FFFE, the merge separator**, has the lowest primary of either root (`0x0200` on the CLDR root), so a string of fields joined by
 it sorts field by field: any difference in an earlier field outranks every difference in a later one,
 at every level. A backwards level 2 is reversed within each field, the separator weighing below every
 secondary weight there; at the identical level it sorts below every code point, U+0000 included.
 
-Each element has a case — lower (or uncased), mixed, or upper. A root element's follows from its
-tertiary weight; a tailored element takes the cases of its string's root letters, as ICU's
+Each element has a case — lower (or uncased), mixed, or upper. A root element's is its upper bit:
+on the CLDR root the case bits FractionalUCA gives it (the root has no mixed case), on the DUCET
+set for an element with a primary whose tertiary weight is an upper-case one; a tailored element takes the cases of its string's root letters, as ICU's
 `setCaseBits` gives them (one tailored primary standing for "uV" is mixed), and a tailored tertiary
 ignorable is upper. `case_level` writes one unit per primary element, 1, 2, 3 for lower, mixed, upper
 (reversed by `case_first = Upper`); `case_first` places a case rank above each tertiary weight
@@ -160,21 +168,58 @@ A `Collation` that tailored anything writes each weight of levels 1–4 as two u
 and then the sub-weight; the case level and the identical level stay one unit each. A collation from
 rules that tailor nothing (settings alone, or no rules) writes the root's keys, byte for byte.
 
-**Stability.** A key depends on the options and on the pinned DUCET version above, nothing else. Keys
+**`max_variable`** picks the last group `Shifted`, `Blanked` and `ShiftTrimmed` treat as
+variable: an element is variable when its primary lies between the root's lowest variable primary
+and the top of that group. On the CLDR root a group's top is the primary just below the next
+group's boundary primary (`U+FDD1` boundaries, see below); on the DUCET it is just below the
+primary of the next group's first character (U+203E after spaces, U+0060 after punctuation, U+00A4
+after symbols, U+0030 after currency). `[maxVariable x]` in rules sets it, and it can be changed on
+a built `Collation` through `options`.
+
+**Stability.** A key depends on the options and on the pinned versions above, nothing else. Keys
 are stable across releases of this package for as long as `ducet_version` is unchanged; a release that
 moves to a new Unicode version changes keys, says so in its notes, and stored keys (an index) must be
 rebuilt. Keys made with different options are not comparable with each other.
 
+### The CLDR root's weights
+
+The CLDR root is ICU's: every mapping, contraction, prefix context, group boundary and special
+position of `FractionalUCA.txt`, with the fractional byte-string weights mapped into the 16-bit
+weights above. The mapping keeps every order the file has and leaves room for tailoring:
+
+- **Primaries.** Every distinct explicit primary of the file with a lead byte below `82` is ranked,
+  and rank *n* becomes `0x0200 + n` — U+FFFE's `02` is `0x0200`, the lowest. The Han boundary
+  `82 02 02` becomes `0xFB3F`; Han characters keep the UTS #10 implicit weights (bases `FB40`,
+  `FB80`, `FB84`) and unassigned code points `FBC0`, exactly as ICU's `E0`..`E4` one-byte primaries
+  (the implicit-range boundaries) become `0xFBBB`..`0xFBBF` just below `FBC0`. The trailing
+  primaries `EF xx` become `0xFF00 | xx`, so U+FFFD is `0xFFFD` and U+FFFF `0xFFFF`.
+- **Secondaries and tertiaries.** Each level's distinct weights are ranked from the file's common
+  byte `05`: the common secondary becomes `0x20` and the common tertiary `0x03`, each other weight
+  its rank's distance from there. The one tertiary below common (`03`, small kana) becomes `0x02`, so
+  `0x01` stays free for a tailored `[before 3]` the common tertiary.
+- **Case** is the top two bits of the tertiary byte; upper (`10`) sets the element's upper bit.
+- **Variable** primaries are those up to `[variable top]`, `0x0201`..`0x04E6`.
+- **Positions.** `[first …]` and `[last …]` take the weights of their lines in the file;
+  `[first variable]`, `[first regular]` and `[first trailing]` are group boundaries, and a reset
+  there places a node before the group's first element, as ICU's builder does.
+- **Prefix contexts** (`004C | 00B7`) become contractions of the prefix and the character weighing
+  the prefix's elements and then the character's own; the `FDD0` lines exist only for ICU's builder
+  and are left out.
+- **Groups and reordering.** The `U+FDD1 x` contractions give each group's boundary primary; the
+  group's kind comes from the General Category of *x* (Zs space, P punctuation, Sc currency, other S
+  symbol, Nd digit, else a script). The `[reorderingTokens]` and `[top_byte]` lines give the table of
+  reorder codes and the lead-byte ranges each covers, ready for `kr`.
+
+Each table is generated: none of it is typed by hand. The CLDR root's printed keys in
+`allkeys_CLDR.txt` and its conformance files are in UCA form, and a test-only module generated from
+`allkeys_CLDR.txt` checks them (see Tests).
+
 ## Planned
 
-- **Tailoring, the rest of ICU's behaviour**: the group-boundary primaries ICU's root has at the start
-  of each group (`[first variable]`, `[first regular]` and `[first trailing]` resets relative to them,
-  and resets to the `U+FDD1` boundary contractions), and a `maxVariable` change on a built
-  `Collation` with group ends derived from the root data.
 - **Per-locale tailorings** from CLDR, and a `collator(locale)` entry point reading BCP 47 `-u-`
   keywords (`co`, `ks`, `ka`, `kb`, `kc`, `kf`, `kn`, `kr`, `kv`).
-- **Script reordering** (`kr`), and **case bits exactly as CLDR's FractionalUCA assigns them** for
-  `kc` and `kf` (today the case rank comes from each element's UCA tertiary weight).
+- **Script reordering** (`kr`, `[reorder]`) over the reorder-group table the CLDR root already
+  carries.
 
 ## Regenerating the tables for a new Unicode version
 
@@ -189,33 +234,48 @@ cp <allkeys.txt> tests/data/collation/allkeys.txt
 sysl run tools/collation -- tests/data/collation/allkeys.txt <ucd dir> sh/sysl/unicode/collation/data/data.sysl
 ```
 
-The CLDR root comes from the matching CLDR release's `common/uca/allkeys_CLDR.txt`
-(`https://github.com/unicode-org/cldr/tree/release-<n>/common/uca`), which has no
-`@implicitweights` lines of its own and takes the DUCET's:
+The CLDR root comes from ICU's `icu4c/source/data/unidata/FractionalUCA.txt` for the matching
+CLDR release; the test-only module checking the conformance files' printed keys comes from CLDR's
+`common/uca/allkeys_CLDR.txt` (`https://github.com/unicode-org/cldr/tree/release-<n>/common/uca`),
+which has no `@implicitweights` lines of its own and takes the DUCET's:
 
 ```
+cp <FractionalUCA.txt> tests/data/cldr/FractionalUCA.txt
+sysl run tools/collation -- tests/data/cldr/FractionalUCA.txt <ucd dir> sh/sysl/unicode/collation/cldr/cldr.sysl cldr
 cp <allkeys_CLDR.txt> tests/data/cldr/allkeys_CLDR.txt
-sysl run tools/collation -- tests/data/cldr/allkeys_CLDR.txt <ucd dir> sh/sysl/unicode/collation/cldr/cldr.sysl cldr tests/data/collation/allkeys.txt
+sysl run tools/collation -- tests/data/cldr/allkeys_CLDR.txt <ucd dir> sh/sysl/unicode/collation/cldrkeys/cldrkeys.sysl cldrkeys tests/data/collation/allkeys.txt
 ```
 
 Then replace the vendored test data (`tests/data/normalization/NormalizationTest.txt` from `ucd/`,
 `tests/data/collation/CollationTest_*.txt` from `uca/`, `tests/data/cldr/CollationTest_CLDR_*.txt`
-from CLDR's `common/uca/`), update the version assertions and the entry counts in the tests, and run
-`sysl test .`.
+from CLDR's `common/uca/`, `tests/data/icu/collationtest.txt` from ICU), update the version
+assertions and the entry counts in the tests, and run `sysl test .`.
 
 ## Tests
 
-`sysl test .` runs 95 tests: 35 for normalization — every line of the vendored
+`sysl test .` runs 150 tests. For normalization: every line of the vendored
 `NormalizationTest.txt` (18.0.0) with all of its invariants and every unlisted code point, random text
 checked against a reference canonical ordering, the quick check against full normalization, Hangul,
-composition exclusions, the surrogate and table boundaries, and each malformed-UTF-8 case — 32 for
-the collation tables — every one of the 40,467 entries of the vendored `allkeys.txt` (974
-contractions) read back through the lookups, the trie's structure, implicit weights for each kind of
-range, and the variable boundary — and 28 for the algorithm: all 212,066 lines of each DUCET
-conformance file and all 210,186 lines of each CLDR root conformance file (each key equal to the
-printed key, keys non-decreasing, `compare` agreeing), the CLDR root's non-variable symbols and its
-U+FFFE and U+FFFF, numeric ordering over Nd digits of every script (and not over superscripts),
-the identical level and its key, every NFD
+composition exclusions, the surrogate and table boundaries, and each malformed-UTF-8 case. For the
+collation tables: every one of the 40,467 entries of the vendored `allkeys.txt` (974 contractions)
+read back through the lookups, its `*` marks against the variable range, and every line of
+`FractionalUCA.txt` read back through the CLDR root's lookups, with the weight mapping recomputed
+independently of the generator; the positions, group boundaries, reorder table, upper bit, the trie's
+structure, implicit weights for each kind of range, and the variable boundary.
+
+For the algorithm: all 212,066 lines of each DUCET conformance file — each key equal to the printed
+key, keys non-decreasing, `compare` agreeing. All 210,186 lines of each CLDR root conformance file
+(`NON_IGNORABLE` and `SHIFTED`): the CLDR root's keys non-decreasing and `compare` agreeing on
+every adjacent pair, the printed key checked against a key from the test-only `allkeys_CLDR.txt`
+tables under the same options, and no adjacent pair whose printed keys differ but which the CLDR root
+weighs equal. The CLDR root's own keys are in its mapped weights, not the printed UCA form, so they
+are compared by order, not unit for unit. Then ICU's `collationtest.txt`: 862 checks pass, 0 fail,
+none refused; the blocks skipped need locale data (343), `[reorder]` (36) or `[import]` (14).
+`max_variable` over both roots at each group edge, on a built `Collation` and through
+`[maxVariable]`; resets to `[first variable]`, `[first regular]` and `[first trailing]`, and before
+them; the CLDR root's non-variable symbols, long s, siniform and Han-reference lines, prefix
+contexts, its U+FFFE, U+FFFD and U+FFFF; numeric ordering over Nd digits of every script (and not
+over superscripts), the identical level and its key, every NFD
 contraction weighed as its entry, contiguous, discontiguous and blocked contractions, Hangul,
 implicit weights at the range edges, each strength, alternate and option, and 3,000 random pairs over
 an adversarial alphabet with the incremental comparison checked against the keys under six option

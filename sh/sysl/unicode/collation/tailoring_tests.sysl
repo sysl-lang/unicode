@@ -317,3 +317,55 @@ too_many_tailorings_between_two_weights_overflow()
     var b = buf[u32]()
     for cp in 0x30000u32..<0x30000u32 + 65600 do b.push(cp)
     assert(reason_of("&a <*" + to_string(b)) == GapOverflow)
+
+private shifted_equal(c: Collation, a: string, b: string) -> bool
+    var d = c
+    d.options.alternate = Shifted
+    d.compare(a, b) == 0
+
+@test
+before_the_first_regular_lands_after_the_symbol_boundary_and_is_not_variable()
+    val c = ok("&[before 1][first regular]<x")
+    assert(lt(c, "\u{FDD1}\u{263A}", "x"))
+    assert(lt(c, "x", "`"))
+    // Above every punctuation primary, so not variable.
+    assert(lt(c, "\u{2E3B}", "x"))
+    assert(!shifted_equal(c, "axb", "ab"))
+
+@test
+before_the_first_variable_lands_after_the_space_boundary_and_is_variable()
+    val c = ok("&[before 1][first variable]<x")
+    assert(lt(c, "\u{FDD1}\u{A0}", "x"))
+    assert(lt(c, "x", "\t"))
+    assert(shifted_equal(c, "axb", "ab"))
+
+@test
+the_first_variable_with_nothing_after_its_boundary_is_its_first_element()
+    // With nothing tailored after the boundary, [first variable] is U+0009 itself.
+    val c = ok("&[first variable]<x")
+    assert(lt(c, "\t", "x"))
+    assert(lt(c, "x", "\u{B}"))
+    // A node tailored after the boundary becomes [first variable].
+    val d = ok("&[before 1][first variable]<v&[first variable]<<w")
+    assert(lt_at(d, "v", "w", 2))
+    assert(lt(d, "w", "\t"))
+
+@test
+before_the_first_trailing_lands_between_the_unassigned_and_u_fffd()
+    val c = ok("&[before 1][first trailing]<y")
+    assert(lt(c, "\u{FDD1}\u{FDD0}", "y"))
+    assert(lt(c, "\u{10FFFD}", "y"))
+    assert(lt(c, "y", "\u{FFFD}"))
+    val d = ok("&[before 2][first trailing]<<z&[before 1][first trailing]<y&[before 3][first trailing]<<<x")
+    assert(lt_at(d, "x", "y", 3))
+    assert(lt_at(d, "y", "z", 1))
+    assert(lt_at(d, "z", "\u{FFFD}", 2))
+
+@test
+the_ducet_has_no_group_boundaries_to_reset_to()
+    val c = tailor("&[before 1][first variable]<x", Ducet).unwrap()
+    assert(c.compare("x", "\t") == -1)
+    val d = tailor("&[before 1][first regular]<y", Ducet).unwrap()
+    // Before the first regular primary is after the last variable one, U+FFFC's.
+    assert(d.compare("\u{FFFC}", "y") == -1)
+    assert(d.compare("y", "\u{A4}") == -1)

@@ -116,12 +116,9 @@ struct Collation
     private tail: TailTable
     private wide: bool
     private quaternary: bool
-    private custom_variable: bool
-    private variable_top: u32
-
     private weigher(self) -> Weigher =
-        Weigher(self.options, root_tables(self.options.root), self.tail, self.tail.entries.len() > 0, self.wide,
-            self.quaternary, self.custom_variable, self.variable_top)
+        weigher_over(self.options, root_tables(self.options.root), self.tail, self.tail.entries.len() > 0, self.wide,
+            self.quaternary)
 
     /** Whether the rules tailored anything; with nothing tailored, keys are the root's keys. */
     is_tailored(self) -> bool = self.wide
@@ -153,20 +150,18 @@ private no_import(lang: string, kind: string) -> Option[string] = None
 tailor_with_imports(rules: string, root: Root, resolver: &Fn(string, string) -> Option[string]) -> Result[Collation, TailoringError]
     val opts = if root == Ducet then collation_options() else cldr_options()
     var b = Builder(root_tables(root), opts, empty_tail(), map(), buf[u128](), buf[u8](), buf[u8](), buf[u32](), buf[u32](),
-        buf[u32](), buf[u8](), buf[u128](), map(), buf[u32](), buf[u128](), false, false, 0, buf[u32](), buf[usize](), 0, 0,
+        buf[u32](), buf[u8](), buf[u128](), map(), buf[u32](), buf[u128](), false, buf[u32](), buf[usize](), 0, 0,
         resolver)
     b.load(rules)
     b.parse()?
     b.finish()
 
 private const Common2: u32 = 0x20
-private const Common3: u32 = 0x02
 private const KRoot: u8 = 0
 private const KTail: u8 = 1
 private const KBefore: u8 = 2
 private const KCommon: u8 = 3
 
-private common(level: u8) -> u32 = if level == 2 then Common2 else Common3
 
 private err[T](reason: TailoringReason, offset: usize) -> Result[T, TailoringError] = Err(TailoringError(reason, offset))
 
@@ -248,9 +243,7 @@ private struct Builder
     suppressed: Map[u32, bool]
     heads: Buf[u32]
     specials: Buf[u128]
-    custom_variable: bool
     quaternary: bool
-    variable_top: u32
     cps: Buf[u32]
     offs: Buf[usize]
     at: usize
@@ -561,6 +554,29 @@ private struct Builder
         val root_ce = self.specials[usize(which)]
         if which <= 1 then return root_ce
 
+        // Over a root with group boundaries, `[first variable]`, `[first regular]` and `[first
+        // trailing]` stand for the boundary primary before their first root element, as ICU's
+        // CollationBuilder has them: a node tailored after the boundary comes first; with none,
+        // the root element. The trailing boundary is the primary right below U+FFFD's, which no
+        // character has, as ICU's first trailing primary.
+        if which == 6 || which == 8 || which == 12
+            val p = wide_primary(root_ce) >> 16
+            val b = if which != 12 then self.tables.boundary_before(p) elif self.tables.group_start.len > 0 then Some(p - 1) else None
+            if b.is_some()
+                val bce = wide_element(b.unwrap() << 16, Common2 << 16, self.tables.common_tertiary << 16, 0, false)
+                var idx = self.node_for_root_ce(bce, 1)
+                if (self.flags[usize(idx)] & 3) == 0
+                    val n = self.next[usize(idx)]
+                    if n == NoNode
+                        idx = self.node_for_root_ce(root_ce, 1)
+                        if (self.flags[usize(idx)] & 3) == 0 then return root_ce
+                    else
+                        idx = n
+                        if (self.flags[usize(idx)] & 3) == 0 then return temp_ce(idx, 1)
+                if (self.flags[usize(idx)] & 1) != 0 then idx = self.next[usize(self.next[usize(idx)])]
+                if (self.flags[usize(idx)] & 2) != 0 then idx = self.next[usize(self.next[usize(idx)])]
+                return temp_ce(idx, 1)
+
         if which == 2
             // A tailored tertiary node right after [0, 0, 0].
             val idx = self.node_for_root_ce(0, 3)
@@ -639,9 +655,7 @@ private struct Builder
         elif eq_ascii(key, "caseFirst")
             self.opts.case_first = if eq_ascii(value, "upper") then Upper elif eq_ascii(value, "lower") then Lower elif off then Off else return err(BadSettingValue, start)
         elif eq_ascii(key, "maxVariable")
-            val first = if eq_ascii(value, "space") then 0x5Fu32 elif eq_ascii(value, "punct") then 0x60u32 elif eq_ascii(value, "symbol") then 0xA4u32 elif eq_ascii(value, "currency") then 0x30u32 else return err(BadSettingValue, start)
-            self.custom_variable = true
-            self.variable_top = (primary(self.tables.elements(first)[0]) << 16) - 1
+            self.opts.max_variable = if eq_ascii(value, "space") then Space elif eq_ascii(value, "punct") then Punct elif eq_ascii(value, "symbol") then Symbol elif eq_ascii(value, "currency") then Currency else return err(BadSettingValue, start)
         else
             return err(BadSetting, start)
 
@@ -792,7 +806,7 @@ private struct Builder
     // ------------------------------------------------------------------ the node lists
 
     private weigher(self) -> Weigher =
-        Weigher(self.opts, self.tables, self.tail, true, false, false, false, 0)
+        weigher_over(self.opts, self.tables, self.tail, true, false, false)
 
     private new_node(*self, strength: u8, kind: u8, weight: u32) -> u32
         val idx = u32(self.strength.len())
@@ -824,6 +838,9 @@ private struct Builder
                 self.heads.push(h)
                 h
 
+    /** The root's common weight at level 2 or 3. */
+    private common(self, level: u8) -> u32 = if level == 2 then Common2 else self.tables.common_tertiary
+
     private find_common(self, idx: u32, level: u8) -> u32
         if self.strength[usize(idx)] >= level then return idx
         val bit = if level == 2 then 1u8 else 2u8
@@ -835,11 +852,11 @@ private struct Builder
 
     /** The node of a root weight at `level` below node `idx`, inserted in weight order if absent. */
     private weak_node(*self, idx: u32, w: u32, level: u8) -> u32
-        if w == common(level) then return self.find_common(idx, level)
+        if w == self.common(level) then return self.find_common(idx, level)
 
         val bit = if level == 2 then 1u8 else 2u8
 
-        if w != 0 && w < common(level) && (self.flags[usize(idx)] & bit) == 0
+        if w != 0 && w < self.common(level) && (self.flags[usize(idx)] & bit) == 0
             var carried = 0u8
             if level == 2
                 carried = self.flags[usize(idx)] & 2
@@ -847,7 +864,7 @@ private struct Builder
             self.flags[usize(idx)] |= bit
             val after = self.next[usize(idx)]
             val a = self.insert_between(idx, after, level, KRoot, w)
-            val c = self.insert_between(a, after, level, KCommon, common(level))
+            val c = self.insert_between(a, after, level, KCommon, self.common(level))
             self.flags[usize(c)] = carried
             return a
 
@@ -928,7 +945,7 @@ private struct Builder
                 loop
                     val s = self.strength[usize(i)]
                     if s < strength
-                        pw = common(strength)
+                        pw = self.common(strength)
                         break
                     if s == strength && self.kind[usize(i)] != KTail
                         if self.kind[usize(i)] != KBefore then pw = self.weight[usize(i)]
@@ -945,7 +962,7 @@ private struct Builder
                 self.flags[usize(idx)] |= bit
                 val after = self.next[usize(idx)]
                 val b = self.insert_between(idx, after, strength, KBefore, 0)
-                val c = self.insert_between(b, after, strength, KCommon, common(strength))
+                val c = self.insert_between(b, after, strength, KCommon, self.common(strength))
                 self.flags[usize(c)] = carried
                 idx = b
 
@@ -1166,7 +1183,8 @@ private struct Builder
 
     /** Gives every node of one list its wide element. */
     private assign(*self, head: u32, boundaries: (u32, u32)) -> Result[unit, TailoringError]
-        var cur = [self.weight[usize(head)] << 16, Common2 << 16, Common3 << 16, 0u32]
+        val common3 = self.tables.common_tertiary
+        var cur = [self.weight[usize(head)] << 16, Common2 << 16, common3 << 16, 0u32]
         var seen = [true, false, false, false]
         var i = self.next[usize(head)]
 
@@ -1186,7 +1204,7 @@ private struct Builder
                 cur[n - 1] += 1
             elif k == KBefore
                 var count = 0u32
-                var target = common(u8(n))
+                var target = self.common(u8(n))
                 var j = self.next[usize(i)]
                 while j != NoNode
                     val s = usize(self.strength[usize(j)])
@@ -1208,7 +1226,7 @@ private struct Builder
             seen[n - 1] = true
             for m in n..<4 do seen[m] = false
             if n < 2 then cur[1] = Common2 << 16
-            if n < 3 then cur[2] = Common3 << 16
+            if n < 3 then cur[2] = common3 << 16
             if n < 4 then cur[3] = 0
 
             self.node_ce[usize(i)] = wide_element(cur[0], cur[1], cur[2], cur[3], self.is_variable_primary(cur[0]))
@@ -1232,9 +1250,7 @@ private struct Builder
             for ce in x.ces do ces.push(if is_temp(ce) then self.node_ce[usize(temp_index(ce))] | (ce & CaseMask) else ce)
             self.tail.entries[e] = TailEntry(x.prefix, x.cps, ces, x.next)
 
-        val custom = self.custom_variable || tailored
-        val top = if self.custom_variable then self.variable_top else (self.tables.variable_high << 16) | 0xFFFF
-        Ok(Collation(self.opts, self.tail, tailored, self.quaternary, custom, top))
+        Ok(Collation(self.opts, self.tail, tailored, self.quaternary))
 
 /** The wide secondary and tertiary CE boundaries: the middle of the sub-weight range above the
  * highest secondary any element with a primary has, and above the highest tertiary any element
@@ -1243,7 +1259,7 @@ private struct Builder
  */
 private ce_boundaries(t: RootTables) -> (u32, u32)
     var sec = Common2
-    var ter = Common3
+    var ter = t.common_tertiary
 
     for ce in t.all_elements()
         if primary(ce) != 0 && secondary(ce) > sec then sec = secondary(ce)
@@ -1256,6 +1272,12 @@ private ce_boundaries(t: RootTables) -> (u32, u32)
  * (unused here), trailing, each first then last.
  */
 private special_elements(t: RootTables) -> Buf[u128]
+    // The CLDR root reads them from FractionalUCA's `[first …]` and `[last …]` lines.
+    if t.position(0).is_some()
+        val listed = buf[u128]()
+        for k in 0..<14 do listed.push(widen(t.position(k).unwrap()))
+        return listed
+
     var sec_lo = 0xFFFFFFFFu32
     var sec_hi = 0u32
     var ter_lo = 0xFFFFFFFFu32
@@ -1311,12 +1333,13 @@ private special_elements(t: RootTables) -> Buf[u128]
     out.push(wide_element(0, 0, ter_hi << 16, 0, false))
     out.push(widen(pi_lo))
     out.push(widen(pi_hi))
-    out.push(wide_element(var_lo << 16, Common2 << 16, Common3 << 16, 0, true))
-    out.push(wide_element(var_hi << 16, Common2 << 16, Common3 << 16, 0, true))
-    out.push(wide_element(reg_lo << 16, Common2 << 16, Common3 << 16, 0, false))
-    out.push(wide_element(reg_hi << 16, Common2 << 16, Common3 << 16, 0, false))
+    val c3 = t.common_tertiary << 16
+    out.push(wide_element(var_lo << 16, Common2 << 16, c3, 0, true))
+    out.push(wide_element(var_hi << 16, Common2 << 16, c3, 0, true))
+    out.push(wide_element(reg_lo << 16, Common2 << 16, c3, 0, false))
+    out.push(wide_element(reg_hi << 16, Common2 << 16, c3, 0, false))
     out.push(0)
     out.push(0)
-    out.push(wide_element(trail_lo << 16, Common2 << 16, Common3 << 16, 0, false))
-    out.push(wide_element(trail_hi << 16, Common2 << 16, Common3 << 16, 0, false))
+    out.push(wide_element(trail_lo << 16, Common2 << 16, c3, 0, false))
+    out.push(wide_element(trail_hi << 16, Common2 << 16, c3, 0, false))
     out

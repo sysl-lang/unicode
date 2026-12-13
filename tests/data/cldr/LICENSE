@@ -1,7 +1,9 @@
 The files in this directory are unmodified copies of Unicode CLDR 49 data files (UCA 18.0.0), from
 https://github.com/unicode-org/cldr/tree/release-49/common/uca: `allkeys_CLDR.txt`,
-`CollationTest_CLDR_NON_IGNORABLE.txt` and `CollationTest_CLDR_SHIFTED.txt`. They are used under the
-following licence.
+`CollationTest_CLDR_NON_IGNORABLE.txt` and `CollationTest_CLDR_SHIFTED.txt`; and an unmodified copy of
+ICU's `FractionalUCA.txt` for the same root (UCA 18.0.0, its header dated 2026-08-26), from
+`icu4c/source/data/unidata/` of the ICU release matching CLDR 49 (https://github.com/unicode-org/icu),
+© 2016 and later Unicode, Inc. and others. They are used under the following licence.
 
 UNICODE LICENSE V3
 

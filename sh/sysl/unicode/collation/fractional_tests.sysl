@@ -1,0 +1,369 @@
+module sh.sysl.unicode.collation
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.text.{from_utf8, parse_int_base}
+
+// The CLDR root's tables against the vendored FractionalUCA.txt, line by line, with the weight
+// mapping the README describes worked out again here; then the `max_variable` setting.
+
+private hexf(s: string) -> u32 = u32(parse_int_base(s.trim(), 16).unwrap())
+
+/** Space-separated hexadecimal bytes, left-aligned in a `u32`; 0 for none. */
+private frac_weight(field: string) -> u32
+    var v = 0u32
+    var n = 0u32
+    for b in field.fields()
+        v = (v << 8) | hexf(b)
+        n += 1
+    if n == 0 then 0u32 else v << (8 * (4 - n))
+
+/** One element as the file writes it: the Han code point of a `[U+XXXX, …]` element (else
+ * 0xFFFFFFFF), the three weights left-aligned, and the case bits.
+ */
+private struct RawCe
+    han: u32
+    p: u32
+    s: u32
+    t: u32
+    upper: bool
+
+private raw_ces(list: string) -> Buf[RawCe]
+    val out = buf[RawCe]()
+    for piece in list.split("]")
+        val p = piece.trim()
+        if p.len == 0 then continue
+        val w = p[1..<p.len].split(",")
+        if w[0].trim().starts_with("U+")
+            val tb = if w.len >= 2 then frac_weight(w[w.len - 1]) else 0u32
+            val sb = if w.len == 3 then frac_weight(w[1]) else 0u32
+            out.push(RawCe(hexf(w[0].trim()[2..<w[0].trim().len]), 0, sb, tb & 0x3FFFFFFF, (tb >> 30) == 2))
+        else
+            val tb = frac_weight(w[2])
+            out.push(RawCe(0xFFFFFFFF, frac_weight(w[0]), frac_weight(w[1]), tb & 0x3FFFFFFF, (tb >> 30) == 2))
+    out
+
+private struct FracFile
+    keys: Buf[Buf[u32]]
+    prefixes: Buf[Buf[u32]]
+    lists: Buf[Buf[RawCe]]
+    pos_names: Buf[string]
+    pos_ces: Buf[RawCe]
+    tokens: Buf[string]
+    token_leads: Buf[Buf[u32]]
+    prims: Buf[u32]
+    secs: Buf[u32]
+    ters: Buf[u32]
+
+private code_point_list(field: string) -> Buf[u32]
+    val out = buf[u32]()
+    for f in field.fields() do out.push(hexf(f))
+    out
+
+private read_frac() -> FracFile
+    val text = from_utf8(embed("../../../../tests/data/cldr/FractionalUCA.txt")).unwrap()
+    val f = FracFile(buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf())
+    val positions = ["first tertiary ignorable", "last tertiary ignorable", "first secondary ignorable",
+        "last secondary ignorable", "first primary ignorable", "last primary ignorable", "first variable",
+        "last variable", "first regular", "last regular", "first implicit", "last implicit", "first trailing",
+        "last trailing"]
+
+    for whole in text.lines()
+        val line = (whole.index_of("#") match
+            Some(k) -> whole[0..<k]
+            None -> whole).trim()
+        if line.len == 0 then continue
+        if line.starts_with("[first ") || line.starts_with("[last ")
+            val k = line[1..<line.len].index_of("[").unwrap() + 1
+            val name = line[1..<k].trim()
+            for n in positions
+                if n == name
+                    f.pos_names.push(name)
+                    f.pos_ces.push(raw_ces(line[k..<line.len - 1])[0])
+            continue
+        if line.starts_with("[reorderingTokens")
+            val parts = line["[reorderingTokens".len..<line.len - 1].fields()
+            val leads = buf[u32]()
+            for i in 1..<parts.len do leads.push(hexf(parts[i][0..<parts[i].index_of("=").unwrap()]))
+            f.tokens.push(parts[0])
+            f.token_leads.push(leads)
+            continue
+        if line.starts_with("[") then continue
+
+        val semi = line.index_of(";").unwrap()
+        val key = line[0..<semi]
+        key.index_of("|") match
+            Some(bar) ->
+                f.prefixes.push(code_point_list(key[0..<bar]))
+                f.keys.push(code_point_list(key[bar + 1..<key.len]))
+            None ->
+                f.prefixes.push(buf[u32]())
+                f.keys.push(code_point_list(key))
+        f.lists.push(raw_ces(line[semi + 1..<line.len]))
+
+    for list in f.lists
+        for ce in list
+            f.prims.push(ce.p)
+            f.secs.push(ce.s)
+            f.ters.push(ce.t)
+    for ce in f.pos_ces
+        f.prims.push(ce.p)
+        f.secs.push(ce.s)
+        f.ters.push(ce.t)
+    f
+
+private sorted_distinct(xs: Buf[u32]) -> Buf[u32]
+    val all = buf[u32]()
+    for x in xs
+        if x != 0 then all.push(x)
+    all.sort_stable()
+    val out = buf[u32]()
+    for x in all
+        if out.len() == 0 || out[out.len() - 1] != x then out.push(x)
+    out
+
+/** The README's mapping, worked out from the file alone. */
+private struct Mapping
+    prim: Map[u32, u32]
+    sec: Map[u32, u32]
+    ter: Map[u32, u32]
+    counts: Buf[usize]
+
+private mapping_of(f: FracFile) -> Mapping
+    val m = Mapping(map(), map(), map(), buf[usize]())
+    var rank = 0x0200u32
+    val ps = sorted_distinct(f.prims)
+    for p in ps
+        val lead = p >> 24
+        if lead < 0x82
+            m.prim.put(p, rank)
+            rank += 1
+        elif p == 0x82020200
+            m.prim.put(p, 0xFB3F)
+        elif lead >= 0xE0 && lead <= 0xE4
+            m.prim.put(p, 0xFBC0 - (0xE5 - lead))
+        else
+            assert_eq(lead, 0xEFu32)
+            m.prim.put(p, 0xFF00 | ((p >> 16) & 0xFF))
+    m.counts.push(ps.len())
+    m.counts.push(rank_from(f.secs, 0x20, m.sec))
+    m.counts.push(rank_from(f.ters, 0x03, m.ter))
+    m
+
+/** Each distinct weight is `base` plus its rank counted from the common byte 05; answers how many.
+ * The tertiary base is 0x03, so the one tertiary below the common one is 0x02.
+ */
+private rank_from(xs: Buf[u32], base: u32, into: Map[u32, u32]) -> usize
+    val ds = sorted_distinct(xs)
+    var at = 0usize
+    for i in 0..<ds.len()
+        if ds[i] == 0x05000000 then at = i
+    for i in 0..<ds.len() do into.put(ds[i], base + u32(i) - u32(at))
+    ds.len()
+
+private weight(m: Map[u32, u32], w: u32) -> u32 = if w == 0 then 0u32 else m.get(w).unwrap()
+
+private packed(m: Mapping, ce: RawCe, out: Buf[u32])
+    val ter = weight(m.ter, ce.t)
+    if ce.han != 0xFFFFFFFF
+        val (p, q) = root_tables(Cldr).implicit_weights(ce.han)
+        out.push(element(p, if ce.s == 0 then 0x20u32 else weight(m.sec, ce.s), if ter == 0 then 0x03u32 else ter, ce.upper))
+        out.push(element(q, 0, 0, false))
+        return
+    out.push(element(weight(m.prim, ce.p), weight(m.sec, ce.s), ter, ce.upper && ce.p != 0))
+
+@test
+every_fractional_uca_line_maps_to_its_table_entry()
+    val f = read_frac()
+    val m = mapping_of(f)
+    val c = root_tables(Cldr)
+    val own: Map[u32, usize] = map()
+    var prefixed = 0
+
+    for e in 0..<f.keys.len()
+        if f.keys[e].len() == 1 && f.prefixes[e].len() == 0 then own.put(f.keys[e][0], e)
+
+    var builder_only = 0
+
+    for e in 0..<f.keys.len()
+        // `FDD0 x` lines are weights for ICU's builder, not mappings.
+        if f.prefixes[e].len() == 0 && f.keys[e][0] == 0xFDD0
+            assert(c.entry(f.keys[e].view()).is_none())
+            builder_only += 1
+            continue
+
+        val want = buf[u32]()
+        val cps = buf[u32]()
+        // A prefix entry is the contraction of its prefix and its characters, weighing as the
+        // prefix's own elements and then its own.
+        for p in f.prefixes[e]
+            cps.push(p)
+            for ce in f.lists[own.get(p).unwrap()] do packed(m, ce, want)
+        for k in f.keys[e] do cps.push(k)
+        for ce in f.lists[e] do packed(m, ce, want)
+        if f.prefixes[e].len() > 0 then prefixed += 1
+        val got = c.entry(cps.view())
+        assert(got.is_some(), s"entry $e")
+        assert(got.unwrap() == want, s"entry $e")
+
+    assert_eq(f.keys.len(), 60895)
+    assert_eq(prefixed, 4)
+    assert_eq(builder_only, 22)
+    // Small kana have the one tertiary below the common one.
+    assert_eq(c.common_tertiary, 3u32)
+    assert_eq(root_tables(Ducet).common_tertiary, 2u32)
+    assert_eq(tertiary(c.elements(0x3041)[0]), 2u32)
+    assert_eq(tertiary(c.elements(0x3042)[0]), 3u32)
+    assert_eq(tertiary(c.implicit_elements(0x4E00)[0]), 3u32)
+    assert(!c.has_entry(0xFDD0))
+    assert(!c.is_contraction_starter(0xFDD0))
+    // The explicit primaries, the Han boundary, E0, E4, EF FD and EF FF.
+    assert_eq(m.counts[0], 48956 + 5)
+    assert_eq(m.counts[1], 268)
+    assert_eq(m.counts[2], 29)
+
+@test
+the_reset_positions_are_fractional_ucas_first_and_last_lines()
+    val f = read_frac()
+    val m = mapping_of(f)
+    val c = root_tables(Cldr)
+    assert_eq(f.pos_names.len(), 14)
+    for k in 0..<14
+        val want = buf[u32]()
+        packed(m, f.pos_ces[k], want)
+        assert(c.position(k).unwrap() == want[0], f.pos_names[k])
+    // [first variable] is U+0009, [first regular] U+0060, [first trailing] U+FFFD.
+    assert(c.position(6).unwrap() == c.elements(0x9)[0])
+    assert(c.position(8).unwrap() == c.elements(0x60)[0])
+    assert(c.position(12).unwrap() == c.elements(0xFFFD)[0])
+    assert_eq(primary(c.position(7).unwrap()), c.variable_high)
+    assert(c.position(14).is_none())
+    assert(root_tables(Ducet).position(0).is_none())
+
+@test
+the_reorder_groups_are_fractional_ucas_reordering_tokens()
+    val f = read_frac()
+    val m = mapping_of(f)
+    val c = root_tables(Cldr)
+    assert_eq(c.reorder_names.len, f.tokens.len())
+    assert_eq(f.tokens.len(), 186)
+    for k in 0..<f.tokens.len()
+        assert(c.reorder_names[k] == f.tokens[k])
+        val ix = c.reorder_index[k]
+        assert_eq(usize(ix & 0xFF), f.token_leads[k].len())
+        for j in 0..<f.token_leads[k].len()
+            assert_eq(u32(c.reorder_leads[usize(ix >> 8) + j]), f.token_leads[k][j])
+    // Each lead byte's range is exactly the root primaries of its explicit primaries.
+    for p in sorted_distinct(f.prims)
+        val w = m.prim.get(p).unwrap()
+        assert(w >= c.lead_low[usize(p >> 24)] && w <= c.lead_high[usize(p >> 24)])
+    assert_eq(c.lead_low[0x00], 0u32)
+    assert_eq(c.lead_low[0x02], 0x0200u32)
+    assert_eq(c.lead_high[0x02], 0x0200u32)
+    // Lead byte 29 is reserved and empty; Latin's 2A starts right after 28's last primary.
+    assert_eq(c.lead_high[0x29], 0u32)
+    assert_eq(c.lead_low[0x2A], c.lead_high[0x28] + 1)
+
+@test
+the_group_boundaries_are_the_fdd1_contractions_in_order()
+    val c = root_tables(Cldr)
+    var n = 0
+    for k in 0..<c.group_start.len
+        val pair = buf[u32]()
+        pair.push(0xFDD1)
+        pair.push(c.group_char[k])
+        assert_eq(primary(c.entry(pair.view()).unwrap()[0]), c.group_start[k])
+        if k > 0 then assert(c.group_start[k - 1] <= c.group_start[k])
+        n += 1
+    // The first five are the special groups, in order, each named by its representative.
+    assert_eq(c.group_char[0], 0xA0u32)
+    for k in 0..<5 do assert_eq(c.group_kind[k], u8(k + 1))
+    assert_eq(c.group_kind[5], 0u8)
+    assert_eq(c.group_start[0], c.variable_low)
+    // The group tops maxVariable reads: spaces end below U+203E, punctuation is the variable
+    // range, symbols end below U+00A4's boundary, currency below the digits'.
+    assert_eq(c.group_top(GroupSpace).unwrap() + 2, primary(c.elements(0x203E)[0]))
+    assert_eq(c.group_top(GroupPunct).unwrap(), c.variable_high)
+    assert_eq(c.group_top(GroupSymbol).unwrap() + 2, primary(c.elements(0xA4)[0]))
+    assert_eq(c.group_top(GroupCurrency).unwrap() + 1, c.group_start[4])
+    assert(c.group_top(9).is_none())
+    assert(root_tables(Ducet).group_top(GroupSpace).is_none())
+    assert(n > 100)
+
+/** Whether `a` and `b` are equal under the options at strength 3, shifted. */
+private ignores(a: string, b: string, opts: CollationOptions) -> bool = compare(a, b, opts) == 0
+
+private shifted_with(root: Root, g: MaxVariable) -> CollationOptions
+    var o = if root == Ducet then collation_options() else cldr_options()
+    o.alternate = Shifted
+    o.max_variable = g
+    o
+
+@test
+max_variable_moves_the_variable_top_over_the_cldr_root()
+    val space = "a b"
+    val punct = "a-b"
+    val symbol = "a`b"
+    val currency = "a\u{A4}b"
+    val digit = "a0b"
+    for (g, n) in [(Space, 1), (Punct, 2), (Symbol, 3), (Currency, 4)]
+        val o = shifted_with(Cldr, g)
+        assert_eq(ignores(space, "ab", o), n >= 1)
+        assert_eq(ignores(punct, "ab", o), n >= 2)
+        assert_eq(ignores(symbol, "ab", o), n >= 3)
+        assert_eq(ignores(currency, "ab", o), n >= 4)
+        assert(!ignores(digit, "ab", o))
+    // The default is punctuation, as CLDR's root says.
+    assert_eq(variable_top(root_tables(Cldr), Default), variable_top(root_tables(Cldr), Punct))
+    assert(ignores(punct, "ab", shifted_with(Cldr, Default)))
+    assert(!ignores(symbol, "ab", shifted_with(Cldr, Default)))
+    // Non-ignorable weighing ignores the setting.
+    var ni = cldr_options()
+    ni.max_variable = Currency
+    assert(!ignores(currency, "ab", ni))
+
+@test
+max_variable_edges_the_group_boundaries()
+    val c = root_tables(Cldr)
+    // U+203E, the first punctuation, is variable under Punct and not under Space; U+0060, the
+    // first symbol, under Symbol and not Punct; U+00A4, the first currency, under Currency only.
+    assert(!ignores("a\u{203E}b", "ab", shifted_with(Cldr, Space)))
+    assert(ignores("a\u{203E}b", "ab", shifted_with(Cldr, Punct)))
+    assert(!ignores("a\u{A4}b", "ab", shifted_with(Cldr, Symbol)))
+    // A space far from U+0020, the ideographic space, is variable under Space.
+    assert(ignores("a\u{3000}b", "ab", shifted_with(Cldr, Space)))
+    assert(variable_top(c, Space) < variable_top(c, Punct))
+    assert(variable_top(c, Punct) < variable_top(c, Symbol))
+    assert(variable_top(c, Symbol) < variable_top(c, Currency))
+
+@test
+max_variable_over_the_ducet_ends_below_each_next_groups_first_character()
+    assert(ignores("a-b", "ab", shifted_with(Ducet, Default)))
+    assert(!ignores("a\u{203E}b", "ab", shifted_with(Ducet, Space)))
+    assert(ignores("a b", "ab", shifted_with(Ducet, Space)))
+    assert(ignores("a\u{203E}b", "ab", shifted_with(Ducet, Punct)))
+    assert(!ignores("a`b", "ab", shifted_with(Ducet, Punct)))
+    assert(ignores("a`b", "ab", shifted_with(Ducet, Symbol)))
+    assert(ignores("a\u{A4}b", "ab", shifted_with(Ducet, Currency)))
+    assert(!ignores("a0b", "ab", shifted_with(Ducet, Currency)))
+    // The DUCET's own default keeps its `*` range.
+    assert_eq(variable_top(root_tables(Ducet), Default), (variable_high << 16) | 0xFFFF)
+
+@test
+max_variable_is_a_setting_of_a_built_collation_and_of_the_rules()
+    var c = tailor("", Cldr).unwrap()
+    c.options.alternate = Shifted
+    assert(c.compare("a`b", "ab") != 0)
+    c.options.max_variable = Symbol
+    assert_eq(c.compare("a`b", "ab"), 0)
+    val r = tailor("[maxVariable space][alternate shifted]", Cldr).unwrap()
+    assert(r.options.max_variable == Space)
+    assert_eq(r.compare("a b", "ab"), 0)
+    assert(r.compare("a-b", "ab") != 0)
+    // A tailored primary after the last space is variable under Space; one after the first
+    // punctuation is not.
+    val t = tailor("[maxVariable space][alternate shifted]&\u{3000}<x&\u{203E}<y", Cldr).unwrap()
+    assert_eq(t.compare("axb", "ab"), 0)
+    assert(t.compare("ayb", "ab") != 0)
+    assert(tailor("[maxVariable digit]", Cldr).unwrap_err().reason == BadSettingValue)

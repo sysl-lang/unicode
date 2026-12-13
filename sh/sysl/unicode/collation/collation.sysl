@@ -6,22 +6,32 @@ import sh.sysl.unicode.collation.cldr.*
 
 // The Unicode Collation Algorithm's root tables, read through the generated arrays of
 // `sh.sysl.unicode.collation.data` (the DUCET of UTS #10) and `sh.sysl.unicode.collation.cldr`
-// (the CLDR root collation of UTS #35 Part 5): a code point's collation elements, the contraction
-// trie, the implicit weights of code points with no entry, and the decimal digits.
+// (the CLDR root collation of UTS #35 Part 5, from ICU's FractionalUCA.txt): a code point's
+// collation elements, the contraction trie, the implicit weights of code points with no entry, and
+// the decimal digits; for the CLDR root also its special reset positions and reorder groups.
 //
 // A collation element is a `u32` packed as primary << 15 | secondary << 6 | tertiary << 1 |
-// variable; `element`, `primary`, `secondary`, `tertiary` and `is_variable` build and read one.
+// upper; `element`, `primary`, `secondary`, `tertiary` and `is_upper` build and read one. An
+// element is variable when its primary lies in its root's variable range.
 //
 // The free functions below (`elements`, `entry`, `implicit_weights`, …) read the DUCET; the same
 // lookups on either root are the methods of `RootTables`, from `root_tables`.
 
 /** Which root collation the weights come from. `Ducet` is UTS #10's table, the one its conformance
- * files test; `Cldr` is the CLDR root, which ICU and every CLDR locale build on. The two differ in
- * which symbols are variable (CLDR's are punctuation and spaces only) and in U+FFFE and U+FFFF.
+ * files test; `Cldr` is the CLDR root as ICU builds it from FractionalUCA.txt, the root every ICU
+ * collator (PostgreSQL's ICU collations among them) and every CLDR locale build on. The two differ
+ * in which symbols are variable (CLDR's are punctuation and spaces only), in U+FFFE and U+FFFF, in
+ * the group-boundary primaries CLDR's root has, and in some secondary and tertiary weights.
  */
 enum Root
     Ducet
     Cldr
+
+/** The kinds of the CLDR root's special reorder groups, as `ccol_group_kind` writes them. */
+private[collation] const GroupSpace: u8 = 1
+private[collation] const GroupPunct: u8 = 2
+private[collation] const GroupSymbol: u8 = 3
+private[collation] const GroupCurrency: u8 = 4
 
 /** One root's tables: the version, the trie and its bounds, the contraction trie, the implicit
  * ranges and the decimal digits, as views of the generated arrays.
@@ -33,19 +43,65 @@ struct RootTables
     variable_high: u32
     max_expansion: u32
     max_contraction: u32
-    private stage1: []const u16
-    private stage2: []const u32
-    private ces: []const u32
-    private ctr_cp: []const u32
-    private ctr_ces: []const u32
-    private ctr_kids: []const u32
-    private implicit_lo: []const u32
-    private implicit_hi: []const u32
-    private implicit_prim: []const u32
-    private implicit_origin: []const u32
-    private digit_lo: []const u32
-    private digit_hi: []const u32
-    private digit_first: []const u8
+    /** The common tertiary weight: 0x02 in the DUCET, 0x03 in the CLDR root, whose small kana
+     * have a tertiary below the common one.
+     */
+    common_tertiary: u32
+    private[collation] stage1: []const u16
+    private[collation] stage2: []const u32
+    private[collation] ces: []const u32
+    private[collation] ctr_cp: []const u32
+    private[collation] ctr_ces: []const u32
+    private[collation] ctr_kids: []const u32
+    private[collation] implicit_lo: []const u32
+    private[collation] implicit_hi: []const u32
+    private[collation] implicit_prim: []const u32
+    private[collation] implicit_origin: []const u32
+    private[collation] digit_lo: []const u32
+    private[collation] digit_hi: []const u32
+    private[collation] digit_first: []const u8
+    private[collation] positions: []const u32
+    private[collation] group_start: []const u32
+    private[collation] group_char: []const u32
+    private[collation] group_kind: []const u8
+    private[collation] lead_low: []const u32
+    private[collation] lead_high: []const u32
+    private[collation] reorder_names: []const string
+    private[collation] reorder_index: []const u32
+    private[collation] reorder_leads: []const u8
+
+    /** Whether a packed element of this root is variable: its primary lies in the root's variable
+     * range.
+     */
+    is_variable(self, ce: u32) -> bool
+        val p = primary(ce)
+        p != 0 && p >= self.variable_low && p <= self.variable_high
+
+    /** The packed root element of a special reset position, `which` in the order `[first tertiary
+     * ignorable]`, `[last tertiary ignorable]`, secondary ignorable, primary ignorable, variable,
+     * regular, implicit, trailing, each first then last; None for a root without the table (the
+     * DUCET, whose positions are found from its elements).
+     */
+    private[collation] position(self, which: usize) -> Option[u32] =
+        if which < self.positions.len then Some(self.positions[which]) else None
+
+    /** The group-boundary primary right below primary `p`, when `p` is a group's first real
+     * primary; None otherwise, and always for a root without group boundaries.
+     */
+    private[collation] boundary_before(self, p: u32) -> Option[u32]
+        for s in self.group_start
+            if s + 1 == p then return Some(s)
+        None
+
+    /** The highest primary of the first reorder group of a kind (`GroupSpace` … `GroupDigit`):
+     * just below the next group's boundary primary. None for a root without group boundaries (the
+     * DUCET) or a kind it has no group of.
+     */
+    private[collation] group_top(self, kind: u8) -> Option[u32]
+        for k in 0..<self.group_kind.len
+            if self.group_kind[k] == kind
+                return if k + 1 < self.group_start.len then Some(self.group_start[k + 1] - 1) else None
+        None
 
     /** A code point's trie value, encoded as the data module's header says; 0 for no entry. */
     private[collation] trie_value(self, cp: u32) -> u32 =
@@ -61,7 +117,12 @@ struct RootTables
         out
 
     /** Whether the root has an entry for the code point alone. */
-    has_entry(self, cp: u32) -> bool = self.trie_value(cp) != 0
+    has_entry(self, cp: u32) -> bool
+        val v = self.trie_value(cp)
+        if v == 0 then return false
+        // A contraction starter with no mapping of its own (the CLDR root's U+FDD1) has none.
+        if (v & UcolSingle) == 0 && (v & UcolContraction) != 0 then return self.ctr_ces[usize(v & 0x3FFFFFFF)] != 0
+        true
 
     /** The elements the code point alone maps to; empty when it has no entry. */
     elements(self, cp: u32) -> Buf[u32]
@@ -170,7 +231,7 @@ struct RootTables
     implicit_elements(self, cp: u32) -> Buf[u32]
         val (p, q) = self.implicit_weights(cp)
         val out = buf[u32]()
-        out.push(element(p, 0x20, 0x02, false))
+        out.push(element(p, 0x20, self.common_tertiary, false))
         out.push(element(q, 0, 0, false))
         out
 
@@ -191,15 +252,35 @@ struct RootTables
 
         -1
 
+private val no_u32 = [0u32]
+private val no_u8 = [0u8]
+private val no_names = [""]
+
 private val ducet_tables = RootTables(ucol_version, UcolTrieLimit, UcolVariableLow, UcolVariableHigh,
-    UcolMaxExpansion, UcolMaxContraction, ucol_stage1[..], ucol_stage2[..], ucol_ces[..], ucol_ctr_cp[..],
+    UcolMaxExpansion, UcolMaxContraction, 0x02, ucol_stage1[..], ucol_stage2[..], ucol_ces[..], ucol_ctr_cp[..],
     ucol_ctr_ces[..], ucol_ctr_kids[..], ucol_implicit_lo[..], ucol_implicit_hi[..], ucol_implicit_prim[..],
-    ucol_implicit_origin[..], ucol_digit_lo[..], ucol_digit_hi[..], ucol_digit_value[..])
+    ucol_implicit_origin[..], ucol_digit_lo[..], ucol_digit_hi[..], ucol_digit_value[..], no_u32[0..<0],
+    no_u32[0..<0], no_u32[0..<0], no_u8[0..<0], no_u32[0..<0], no_u32[0..<0], no_names[0..<0], no_u32[0..<0],
+    no_u8[0..<0])
 
 private val cldr_tables = RootTables(ccol_version, CcolTrieLimit, CcolVariableLow, CcolVariableHigh,
-    CcolMaxExpansion, CcolMaxContraction, ccol_stage1[..], ccol_stage2[..], ccol_ces[..], ccol_ctr_cp[..],
+    CcolMaxExpansion, CcolMaxContraction, CcolCommonTertiary, ccol_stage1[..], ccol_stage2[..], ccol_ces[..], ccol_ctr_cp[..],
     ccol_ctr_ces[..], ccol_ctr_kids[..], ccol_implicit_lo[..], ccol_implicit_hi[..], ccol_implicit_prim[..],
-    ccol_implicit_origin[..], ccol_digit_lo[..], ccol_digit_hi[..], ccol_digit_value[..])
+    ccol_implicit_origin[..], ccol_digit_lo[..], ccol_digit_hi[..], ccol_digit_value[..], ccol_positions[..],
+    ccol_group_start[..], ccol_group_char[..], ccol_group_kind[..], ccol_lead_low[..], ccol_lead_high[..], ccol_reorder_names[..], ccol_reorder_index[..], ccol_reorder_leads[..])
+
+/** Tables over generated arrays without the CLDR root's positions and reorder groups: the DUCET's
+ * shape, as the conformance tests build for CLDR's UCA-form root.
+ */
+private[collation] plain_tables(version: string, trie_limit: u32, variable_low: u32, variable_high: u32,
+        max_expansion: u32, max_contraction: u32, stage1: []const u16, stage2: []const u32, ces: []const u32,
+        ctr_cp: []const u32, ctr_ces: []const u32, ctr_kids: []const u32, implicit_lo: []const u32,
+        implicit_hi: []const u32, implicit_prim: []const u32, implicit_origin: []const u32,
+        digit_lo: []const u32, digit_hi: []const u32, digit_first: []const u8) -> RootTables =
+    RootTables(version, trie_limit, variable_low, variable_high, max_expansion, max_contraction, 0x02, stage1, stage2,
+        ces, ctr_cp, ctr_ces, ctr_kids, implicit_lo, implicit_hi, implicit_prim, implicit_origin, digit_lo,
+        digit_hi, digit_first, no_u32[0..<0], no_u32[0..<0], no_u32[0..<0], no_u8[0..<0], no_u32[0..<0],
+        no_u32[0..<0], no_names[0..<0], no_u32[0..<0], no_u8[0..<0])
 
 /** The tables of a root collation. */
 root_tables(root: Root) -> RootTables = if root == Ducet then ducet_tables else cldr_tables
@@ -222,9 +303,9 @@ val max_expansion = UcolMaxExpansion
 /** The most code points in any contraction. */
 val max_contraction = UcolMaxContraction
 
-/** A packed collation element; `variable` marks an element DUCET writes with `*`. */
-element(p: u32, s: u32, t: u32, variable: bool) -> u32 =
-    (p << 15) | (s << 6) | (t << 1) | (if variable then 1u32 else 0u32)
+/** A packed collation element; `upper` marks an upper-case element with a primary. */
+element(p: u32, s: u32, t: u32, upper: bool) -> u32 =
+    (p << 15) | (s << 6) | (t << 1) | (if upper then 1u32 else 0u32)
 
 /** The primary weight of a packed element. */
 primary(ce: u32) -> u32 = ce >> 15
@@ -235,8 +316,16 @@ secondary(ce: u32) -> u32 = (ce >> 6) & 0x1FF
 /** The tertiary weight of a packed element. */
 tertiary(ce: u32) -> u32 = (ce >> 1) & 0x1F
 
-/** Whether a packed element is variable (`*` in DUCET). */
-is_variable(ce: u32) -> bool = (ce & 1) != 0
+/** Whether a packed element is upper case: in the DUCET an element with a primary and an
+ * upper-case tertiary weight (UTS #10 Table 17), in the CLDR root one FractionalUCA's case bits
+ * mark upper.
+ */
+is_upper(ce: u32) -> bool = (ce & 1) != 0
+
+/** Whether a packed DUCET element is variable (`*` in DUCET): its primary lies in
+ * `variable_low`..`variable_high`. `root_tables(root).is_variable` answers for either root.
+ */
+is_variable(ce: u32) -> bool = ducet_tables.is_variable(ce)
 
 /** A code point's DUCET trie value; 0 for no entry. */
 private[collation] trie_value(cp: u32) -> u32 = ducet_tables.trie_value(cp)

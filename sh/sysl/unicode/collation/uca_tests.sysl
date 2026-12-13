@@ -4,6 +4,7 @@ module sh.sysl.unicode.collation
 import sysl.buf.{Buf, buf}
 import sysl.text.{from_utf8, parse_int_base}
 import sh.sysl.unicode.normalization.nfd_code_points
+import sh.sysl.unicode.collation.cldrkeys.*
 
 // The collation algorithm against every line of the vendored conformance files, then edge cases
 // the files do not single out, and the incremental comparison against sort keys.
@@ -32,14 +33,25 @@ private expected_key(text: string) -> Buf[u8]
 
     out
 
-/** Runs one conformance file: every line's key equals the bracketed key, keys never decrease from
- * line to line, and `compare` agrees with the keys. Answers (lines, passed).
+/** What one conformance file's run found: its lines, the lines that passed, and the lines whose
+ * printed key is above the line before's while the root under test weighs the two equal.
  */
-private run_conformance(text: string, opts: CollationOptions) -> (int, int)
-    var lines = 0
-    var passed = 0
+private struct Conformance
+    lines: int
+    passed: int
+    merged: int
+
+/** Runs one conformance file. A line passes when the key `keys` weighs for it is the bracketed
+ * key, the key `opts` gives it is not below the line before's, and `compare` under `opts` agrees
+ * with those two keys. For the DUCET `keys` weighs with `opts` itself; for the CLDR root the
+ * printed keys are in `allkeys_CLDR.txt`'s UCA form, so `keys` weighs over that table while the
+ * order is checked over the root ICU uses.
+ */
+private run_conformance(text: string, opts: CollationOptions, keys: Weigher) -> Conformance
+    var c = Conformance(0, 0, 0)
     var prev = buf[u32]()
     var prev_key = buf[u8]()
+    var prev_printed = buf[u8]()
 
     for line in text.lines()
         if line.len == 0 || line.starts_with("#") then continue
@@ -51,40 +63,45 @@ private run_conformance(text: string, opts: CollationOptions) -> (int, int)
 
         for f in line[0..<semi].fields() do cps.push(hex(f))
 
+        val printed = expected_key(line[open + 1..<close])
         val key = sort_key_code_points(cps.view(), opts)
-        var ok = key == expected_key(line[open + 1..<close])
+        var ok = weigher_key(cps.view(), keys) == printed
 
-        if lines > 0
+        if c.lines > 0
             val by_key = compare_keys(prev_key.view(), key.view())
             ok = ok && by_key <= 0 && compare_code_points(prev.view(), cps.view(), opts) == by_key
+            if by_key == 0 && compare_keys(prev_printed.view(), printed.view()) < 0 then c.merged += 1
 
-        lines += 1
+        c.lines += 1
 
         if ok
-            passed += 1
-        else if lines - passed <= 5
+            c.passed += 1
+        else if c.lines - c.passed <= 5
             println("conformance failure:", line)
 
         prev = cps
         prev_key = key
+        prev_printed = printed
 
-    (lines, passed)
+    c
 
 @test
 every_non_ignorable_conformance_line_passes()
     val text = from_utf8(embed("../../../../tests/data/collation/CollationTest_NON_IGNORABLE.txt")).unwrap()
-    val (lines, passed) = run_conformance(text, at(3))
-    println("CollationTest_NON_IGNORABLE:", passed, "of", lines)
-    assert_eq(lines, 212066)
-    assert_eq(passed, lines)
+    val c = run_conformance(text, at(3), root_weigher(at(3)))
+    println("CollationTest_NON_IGNORABLE:", c.passed, "of", c.lines)
+    assert_eq(c.lines, 212066)
+    assert_eq(c.passed, c.lines)
+    assert_eq(c.merged, 0)
 
 @test
 every_shifted_conformance_line_passes()
     val text = from_utf8(embed("../../../../tests/data/collation/CollationTest_SHIFTED.txt")).unwrap()
-    val (lines, passed) = run_conformance(text, shifted(4))
-    println("CollationTest_SHIFTED:", passed, "of", lines)
-    assert_eq(lines, 212066)
-    assert_eq(passed, lines)
+    val c = run_conformance(text, shifted(4), root_weigher(shifted(4)))
+    println("CollationTest_SHIFTED:", c.passed, "of", c.lines)
+    assert_eq(c.lines, 212066)
+    assert_eq(c.passed, c.lines)
+    assert_eq(c.merged, 0)
 
 private cldr_at(strength: u8, alternate: Alternate) -> CollationOptions
     var o = cldr_options()
@@ -92,21 +109,34 @@ private cldr_at(strength: u8, alternate: Alternate) -> CollationOptions
     o.alternate = alternate
     o
 
+/** CLDR's root in the UCA form of `allkeys_CLDR.txt`, the form its conformance files print. */
+private cldr_keys_tables() -> RootTables =
+    plain_tables(kcol_version, KcolTrieLimit, KcolVariableLow, KcolVariableHigh, KcolMaxExpansion,
+        KcolMaxContraction, kcol_stage1[..], kcol_stage2[..], kcol_ces[..], kcol_ctr_cp[..], kcol_ctr_ces[..],
+        kcol_ctr_kids[..], kcol_implicit_lo[..], kcol_implicit_hi[..], kcol_implicit_prim[..],
+        kcol_implicit_origin[..], kcol_digit_lo[..], kcol_digit_hi[..], kcol_digit_value[..])
+
+private cldr_keys(opts: CollationOptions) -> Weigher = weigher_over(opts, cldr_keys_tables(), empty_tail(), false, false, false)
+
 @test
 every_cldr_non_ignorable_conformance_line_passes()
     val text = from_utf8(embed("../../../../tests/data/cldr/CollationTest_CLDR_NON_IGNORABLE.txt")).unwrap()
-    val (lines, passed) = run_conformance(text, cldr_at(3, NonIgnorable))
-    println("CollationTest_CLDR_NON_IGNORABLE:", passed, "of", lines)
-    assert_eq(lines, 210186)
-    assert_eq(passed, lines)
+    val o = cldr_at(3, NonIgnorable)
+    val c = run_conformance(text, o, cldr_keys(o))
+    println("CollationTest_CLDR_NON_IGNORABLE:", c.passed, "of", c.lines, "merged", c.merged)
+    assert_eq(c.lines, 210186)
+    assert_eq(c.passed, c.lines)
+    assert_eq(c.merged, 0)
 
 @test
 every_cldr_shifted_conformance_line_passes()
     val text = from_utf8(embed("../../../../tests/data/cldr/CollationTest_CLDR_SHIFTED.txt")).unwrap()
-    val (lines, passed) = run_conformance(text, cldr_at(4, Shifted))
-    println("CollationTest_CLDR_SHIFTED:", passed, "of", lines)
-    assert_eq(lines, 210186)
-    assert_eq(passed, lines)
+    val o = cldr_at(4, Shifted)
+    val c = run_conformance(text, o, cldr_keys(o))
+    println("CollationTest_CLDR_SHIFTED:", c.passed, "of", c.lines, "merged", c.merged)
+    assert_eq(c.lines, 210186)
+    assert_eq(c.passed, c.lines)
+    assert_eq(c.merged, 0)
 
 /** The README's collation examples, as written there. */
 @test
@@ -454,13 +484,83 @@ the_cldr_root_gives_u_fffe_and_u_ffff_their_special_primaries()
     orders("\u{FFFF}", "\u{10FFFD}", cldr_options(), 1)
 
 @test
-both_roots_agree_on_letters_and_contractions()
-    val d = root_tables(Ducet)
+both_roots_order_letters_and_contractions_alike()
+    val words = ["a", "A", "\u{E1}", "b", "\u{438}", "\u{4E00}", "\u{4E01}", "\u{AC00}", "\u{1161}", "L\u{B7}", "L", "l\u{B7}", "ch", "\u{E0E}"]
+    for x in words
+        for y in words
+            assert_eq(compare(x, y, collation_options()), compare(x, y, cldr_options()), x + " " + y)
+    // Han keeps UTS #10's implicit primaries in both.
+    assert(root_tables(Ducet).implicit_weights(0x4E00) == root_tables(Cldr).implicit_weights(0x4E00))
+
+@test
+the_cldr_root_weighs_long_s_as_one_element_with_its_own_secondary()
     val c = root_tables(Cldr)
-    for cp in [0x61u32, 0x41, 0xE9, 0x438, 0x4E00, 0xAC00, 0x1161]
-        assert(d.elements(cp) == c.elements(cp))
-    assert(d.implicit_weights(0x17000) == c.implicit_weights(0x17000))
-    assert(d.entry(code_points("\u{4C}\u{B7}").view()) == c.entry(code_points("\u{4C}\u{B7}").view()))
+    val s = c.elements(0x73)
+    val long_s = c.elements(0x17F)
+    assert_eq(long_s.len(), 1)
+    assert_eq(primary(long_s[0]), primary(s[0]))
+    assert(secondary(long_s[0]) > secondary(s[0]))
+    assert_eq(tertiary(long_s[0]), tertiary(s[0]))
+    // The DUCET writes it as an expansion with a tertiary difference too.
+    assert_eq(elements(0x17F).len(), 2)
+    var two = cldr_options()
+    two.strength = 2
+    orders("s", "\u{17F}", two, -1)
+    var one_level = cldr_options()
+    one_level.strength = 1
+    orders("s", "\u{17F}", one_level, 0)
+
+@test
+the_cldr_root_has_its_group_boundary_primaries()
+    val c = root_tables(Cldr)
+    // U+FDD1 U+263A is the symbol group's first primary: above every punctuation primary, below
+    // U+0060, the first symbol, and not variable.
+    val boundary = c.entry(code_points("\u{FDD1}\u{263A}").view()).unwrap()
+    assert_eq(boundary.len(), 1)
+    val bp = primary(boundary[0])
+    assert_eq(bp, c.variable_high + 1)
+    assert_eq(primary(c.elements(0x60)[0]), bp + 1)
+    assert(!c.is_variable(boundary[0]))
+    // U+FDD1 U+00A0, the space group's first primary, is the lowest variable primary.
+    assert_eq(primary(c.entry(code_points("\u{FDD1}\u{A0}").view()).unwrap()[0]), c.variable_low)
+    // U+FDD1 alone has no entry and weighs as an unassigned code point.
+    assert(!c.has_entry(0xFDD1))
+    assert(c.is_contraction_starter(0xFDD1))
+    assert_eq(primary(c.elements(0x9)[0]), c.variable_low + 1)
+
+@test
+the_cldr_root_gives_siniform_scripts_explicit_primaries_and_han_references_the_ideograph()
+    val c = root_tables(Cldr)
+    // Tangut is explicit in FractionalUCA, implicit in the DUCET.
+    assert(c.has_entry(0x17000))
+    assert(!has_entry(0x17000))
+    assert(primary(c.elements(0x17000)[0]) < 0xFB00)
+    // U+2F00 KANGXI RADICAL ONE is U+4E00's implicit primary with its own tertiary.
+    val radical = c.elements(0x2F00)
+    val han = c.implicit_elements(0x4E00)
+    assert_eq(radical.len(), 2)
+    assert_eq(primary(radical[0]), primary(han[0]))
+    assert_eq(primary(radical[1]), primary(han[1]))
+    assert(tertiary(radical[0]) > tertiary(han[0]))
+    // U+FFFD is the first trailing primary.
+    assert_eq(primary(c.elements(0xFFFD)[0]), 0xFFFDu32)
+
+@test
+the_cldr_root_turns_its_prefix_entries_into_contractions()
+    val c = root_tables(Cldr)
+    val l = c.elements(0x6C)
+    val pair = c.entry(code_points("l\u{B7}").view()).unwrap()
+    assert_eq(pair.len(), 2)
+    assert(pair[0] == l[0])
+    assert_eq(primary(pair[1]), 0u32)
+    // The middle dot alone is punctuation; after L or l it is a secondary difference.
+    var two = cldr_options()
+    two.strength = 2
+    orders("l", "l\u{B7}", two, -1)
+    var one_level = cldr_options()
+    one_level.strength = 1
+    orders("l", "l\u{B7}", one_level, 0)
+    orders("x", "x\u{B7}", one_level, -1)
 
 /** One xorshift step: a tiny generator, the same sequence on every run. */
 private step(x0: u64) -> u64

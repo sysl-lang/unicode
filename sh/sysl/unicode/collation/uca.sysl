@@ -38,6 +38,18 @@ enum CaseFirst
     Upper
     Lower
 
+/** The last group whose elements are variable (ICU's `maxVariable`, BCP 47's `kv`): spaces, then
+ * punctuation, symbols and currency symbols, each including the groups before it. `Default` keeps
+ * the root's own variable elements: DUCET's `*` elements, and the CLDR root's spaces and
+ * punctuation (the same as `Punct` there).
+ */
+enum MaxVariable
+    Default
+    Space
+    Punct
+    Symbol
+    Currency
+
 /** The settings of one collation.
  *
  * - `root`: the root table the weights come from, `Root.Ducet` or `Root.Cldr`.
@@ -51,6 +63,9 @@ enum CaseFirst
  * - `numeric` (`kn`): runs of decimal digits (General Category Nd, any script) compare by numeric
  *   value, as CLDR and ICU do: a digit's script and leading zeros make no difference below the
  *   identical level.
+ * - `max_variable` (`kv`): which groups `alternate` treats as variable, `MaxVariable`. Over the
+ *   CLDR root a group ends where FractionalUCA's next group begins; over the DUCET, which has no
+ *   groups, just below the first character of the next one (U+203E, U+0060, U+00A4, U+0030).
  */
 struct CollationOptions
     root: Root
@@ -60,20 +75,38 @@ struct CollationOptions
     case_level: bool
     case_first: CaseFirst
     numeric: bool
+    max_variable: MaxVariable
 
 /** The strength that compares every level and then the code points. */
 const Identical: u8 = 5
 
 /** UTS #10's defaults over the DUCET: tertiary strength, non-ignorable, no options. */
-collation_options() -> CollationOptions = CollationOptions(Ducet, 3, NonIgnorable, false, false, Off, false)
+collation_options() -> CollationOptions = CollationOptions(Ducet, 3, NonIgnorable, false, false, Off, false, Default)
 
 /** The CLDR root collation's defaults: tertiary strength, non-ignorable, no options. */
-cldr_options() -> CollationOptions = CollationOptions(Cldr, 3, NonIgnorable, false, false, Off, false)
+cldr_options() -> CollationOptions = CollationOptions(Cldr, 3, NonIgnorable, false, false, Off, false, Default)
 
-/** The DUCET tertiary weights of upper-case forms (UTS #10 Table 17's upper-case rows). */
-private is_upper_tertiary(t: u32) -> bool = t match
-    0x08 | 0x09 | 0x0A | 0x0B | 0x0C | 0x0E | 0x11 | 0x12 | 0x1D -> true
-    _ -> false
+/** The highest wide primary a variable element may have under `max_variable`: the root part's
+ * top sub-weight, so tailored primaries after the group's last root primary are variable too.
+ */
+private[collation] variable_top(t: RootTables, g: MaxVariable) -> u32
+    if g == Default then return (t.variable_high << 16) | 0xFFFF
+
+    val kind = g match
+        Space -> GroupSpace
+        Punct -> GroupPunct
+        Symbol -> GroupSymbol
+        _ -> GroupCurrency
+
+    t.group_top(kind) match
+        Some(p) -> (p << 16) | 0xFFFF
+        None ->
+            val first = g match
+                Space -> 0x203Eu32
+                Punct -> 0x60u32
+                Symbol -> 0xA4u32
+                _ -> 0x30u32
+            (primary(t.elements(first)[0]) << 16) - 1
 
 /** The three cases an element can have, as ICU's case bits name them: lower or uncased, mixed (a
  * tailored element standing for upper- and lower-case letters together), and upper.
@@ -90,18 +123,14 @@ private[collation] const CaseMask: u128 = 0x300
 /** A wide element with its explicit case set to `c`. */
 private[collation] with_case(ce: u128, c: u32) -> u128 = (ce & ~CaseMask) | (u128(c + 1) << 8)
 
-/** The case of a wide element: its explicit case if it has one; otherwise upper for a primary
- * element whose tertiary is an upper-case one, upper for a tertiary ignorable (as LDML requires of
+/** The case of a wide element: its explicit case if it has one (a root element's upper bit
+ * becomes one when it is widened); otherwise upper for a tertiary ignorable (as LDML requires of
  * tertiary elements), and lower for anything else.
  */
 private[collation] case_of(ce: u128) -> u32
     val explicit = u32((ce & CaseMask) >> 8)
     if explicit != 0 then return explicit - 1
-    val p = wide_primary(ce)
-    val s = wide_secondary(ce)
-    val t = wide_tertiary(ce)
-    if p != 0 then return if is_upper_tertiary(t >> 16) then CaseUpper else CaseLower
-    if s == 0 && t != 0 then CaseUpper else CaseLower
+    if wide_primary(ce) == 0 && wide_secondary(ce) == 0 && wide_tertiary(ce) != 0 then CaseUpper else CaseLower
 
 /** The case rank placed above a tertiary weight under `case_first` (ICU's tertiary case bits):
  * lower first ranks lower, mixed, upper as 1, 2, 3; upper first ranks a primary element's upper,
@@ -121,9 +150,12 @@ private[collation] case_level_weight(c: u32, first: CaseFirst) -> u128 = if firs
 private[collation] wide_element(p: u32, s: u32, t: u32, q: u32, variable: bool) -> u128 =
     (u128(p) << 96) | (u128(s) << 64) | (u128(t & 0xFFFFFF) << 40) | (u128(q & 0xFFFF) << 24) | (if variable then 1u128 else 0u128)
 
-/** The wide form of a packed root element: each weight shifted into its root part. */
-private[collation] widen(ce: u32) -> u128 =
-    wide_element(primary(ce) << 16, secondary(ce) << 16, tertiary(ce) << 16, 0, is_variable(ce))
+/** The wide form of a packed root element: each weight shifted into its root part, and an upper
+ * element's case made explicit. Variability is left to the weigher's primary range.
+ */
+private[collation] widen(ce: u32) -> u128
+    val w = wide_element(primary(ce) << 16, secondary(ce) << 16, tertiary(ce) << 16, 0, false)
+    if is_upper(ce) then with_case(w, CaseUpper) else w
 
 private[collation] wide_primary(ce: u128) -> u32 = u32(ce >> 96)
 private[collation] wide_secondary(ce: u128) -> u32 = u32((ce >> 64) & 0xFFFFFFFF)
@@ -144,12 +176,16 @@ private[collation] struct Weigher
     tailored: bool
     wide: bool
     quaternary: bool
-    custom_variable: bool
     variable_top: u32
+
+/** A weigher over given tables, the variable top following the options' `max_variable`. */
+private[collation] weigher_over(opts: CollationOptions, t: RootTables, tail: TailTable, tailored: bool, wide: bool,
+        quaternary: bool) -> Weigher =
+    Weigher(opts, t, tail, tailored, wide, quaternary, variable_top(t, opts.max_variable))
 
 /** A weigher for a root collation with no tailoring. */
 private[collation] root_weigher(opts: CollationOptions) -> Weigher =
-    Weigher(opts, root_tables(opts.root), empty_tail(), false, false, false, false, 0)
+    weigher_over(opts, root_tables(opts.root), empty_tail(), false, false, false)
 
 /** The level codes a weigher compares, in key order; 5 is the case level, 6 the identical level. */
 private levels(w: Weigher) -> Buf[u8]
@@ -245,7 +281,7 @@ private struct CeCursor
         if p == 0 && s == 0 && t == 0 then return 0
 
         if alt != NonIgnorable
-            val variable = if self.w.custom_variable then p != 0 && (p >> 16) >= low && p <= self.w.variable_top else (ce & 1) != 0
+            val variable = p != 0 && (p >> 16) >= low && p <= self.w.variable_top
 
             if variable
                 self.after_variable = true
@@ -427,10 +463,16 @@ private struct CeCursor
         val count = end - lead
         val zero = primary(t.elements(0x30)[0])
 
-        self.pending.push(widen(element(zero, 0x20, 0x02, false)))
-        self.pending.push(widen(element(if count > 0xFFFE then 0xFFFE else u32(count), 0x20, 0x02, false)))
+        val ct = t.common_tertiary
 
-        for k in lead..<end do self.pending.push(widen(element(zero + u32(t.digit_value(self.text[k])), 0x20, 0x02, false)))
+        self.pending.push(widen(element(zero, 0x20, ct, false)))
+        self.pending.push(widen(element(if count > 0xFFFE then 0xFFFE else u32(count), 0x20, ct, false)))
+
+        // Each digit weighs as its ASCII digit's primary; the CLDR root's digit primaries are not
+        // consecutive, so each is looked up.
+        for k in lead..<end
+            val digit = primary(t.elements(0x30 + u32(t.digit_value(self.text[k])))[0])
+            self.pending.push(widen(element(digit, 0x20, ct, false)))
 
         self.at = end
 

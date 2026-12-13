@@ -1,13 +1,17 @@
-// Writes the Unicode Collation Algorithm's root tables, `sh/sysl/unicode/collation/data/data.sysl`,
-// from the Default Unicode Collation Element Table and the Unicode Character Database:
+// Writes the Unicode Collation Algorithm's root tables from a root collation table and the Unicode
+// Character Database:
 //
-//   collation <allkeys.txt> <ucd dir> <out.sysl>
+//   collation <allkeys.txt> <ucd dir> <out.sysl>                             the DUCET
+//   collation <FractionalUCA.txt> <ucd dir> <out.sysl> cldr                  the CLDR root
+//   collation <allkeys_CLDR.txt> <ucd dir> <out.sysl> cldrkeys <allkeys.txt> CLDR's UCA-form root
 //
 // `<allkeys.txt>` is the DUCET of the pinned version, from https://www.unicode.org/Public/<version>/uca/
-// (vendored as `tests/data/collation/allkeys.txt`). `<ucd dir>` holds the same version's
-// `UnicodeData.txt`, `PropList.txt` and `Blocks.txt`, from https://www.unicode.org/Public/<version>/ucd/;
-// they decide which code points take the implicit weights of UTS #10 §10.1. The output's header says
-// what each table holds.
+// (vendored as `tests/data/collation/allkeys.txt`). `FractionalUCA.txt` is ICU's root collation of the
+// matching CLDR release, the table ICU builds every collator on (vendored as
+// `tests/data/cldr/FractionalUCA.txt`); `allkeys_CLDR.txt` is the same root in UCA form, which only the
+// conformance tests read. `<ucd dir>` holds the same version's `UnicodeData.txt`, `PropList.txt` and
+// `Blocks.txt`, from https://www.unicode.org/Public/<version>/ucd/; they decide which code points take
+// the implicit weights of UTS #10 §10.1. The output's header says what each table holds.
 
 import sysl.buf.{Buf, buf, buf_filled}
 import sysl.container.{Map, map}
@@ -31,9 +35,9 @@ const ListMaxLen: u64 = 63
 const KidsShift: u64 = 8
 const KidsMaxCount: u64 = 255
 
-/** The DUCET as read: every entry's key (one code point, or a contraction's several) and its
- * collation elements, each packed into 31 bits by `pack_ce`; for each code point its one-code-point
- * entry; and the `@implicitweights` ranges.
+/** A root table as read: every entry's key (one code point, or a contraction's several) and its
+ * collation elements, each packed into 31 bits by `pack_ce`, with whether each is variable; for
+ * each code point its one-code-point entry; and the `@implicitweights` ranges.
  */
 struct Ducet
     key_start: Buf[u32]
@@ -42,6 +46,7 @@ struct Ducet
     ce_start: Buf[u32]
     ce_len: Buf[u32]
     ces: Buf[u32]
+    variable: Buf[bool]
     single: Buf[u32]
     iw_lo: Buf[u32]
     iw_hi: Buf[u32]
@@ -56,6 +61,27 @@ struct Ucd
     unified: Buf[bool]
     core_block: Buf[bool]
     digit: Buf[i32]
+    group_kind: Buf[u8]
+
+/** The special reorder group a code point's General Category puts it in, as FractionalUCA's
+ * group-boundary contractions (`FDD1 263A`) name a group by a representative character: 1 space
+ * separators, 2 punctuation, 3 symbols other than currency, 4 currency symbols, 5 decimal digits;
+ * 0 anything else (a script's letters).
+ */
+const GroupScript: u8 = 0
+const GroupSpace: u8 = 1
+const GroupPunct: u8 = 2
+const GroupSymbol: u8 = 3
+const GroupCurrency: u8 = 4
+const GroupDigit: u8 = 5
+
+private group_of_category(gc: string) -> u8 =
+    if gc == "Zs" then GroupSpace
+    elif gc.starts_with("P") then GroupPunct
+    elif gc == "Sc" then GroupCurrency
+    elif gc.starts_with("S") then GroupSymbol
+    elif gc == "Nd" then GroupDigit
+    else GroupScript
 
 /** The contraction trie as built: one node per contraction prefix, children as sibling lists. */
 struct Trie
@@ -73,20 +99,44 @@ struct Target
     source: string
 
 main(args: []string)
-    if args.len != 4 && args.len != 6
-        eprints("usage: collation <allkeys.txt> <ucd dir> <out.sysl> [cldr <DUCET allkeys.txt>]\n")
+    val fractional = args.len == 5 && args[4] == "cldr"
+
+    if !(args.len == 4 || fractional || (args.len == 6 && args[4] == "cldrkeys"))
+        eprints("usage: collation <allkeys.txt> <ucd dir> <out.sysl> [cldrkeys <DUCET allkeys.txt>]\n")
+        eprints("       collation <FractionalUCA.txt> <ucd dir> <out.sysl> cldr\n")
         exit(2)
 
     val target =
-        if args.len == 6 && args[4] == "cldr"
-            Target("sh.sysl.unicode.collation.cldr", "ccol", "CLDR root collation, `allkeys_CLDR.txt`,")
+        if fractional
+            Target("sh.sysl.unicode.collation.cldr", "ccol", "CLDR root collation, ICU's `FractionalUCA.txt`,")
         elif args.len == 6
-            die(s"unknown table kind: ${args[4]}")
-            Target("", "", "")
+            Target("sh.sysl.unicode.collation.cldrkeys", "kcol", "CLDR root collation in UCA form,\n// `allkeys_CLDR.txt`,")
         else
             Target("sh.sysl.unicode.collation.data", "ucol", "Default Unicode Collation\n// Element Table (DUCET), `allkeys.txt`,")
 
-    val t = Ducet(buf(), buf(), buf(), buf(), buf(), buf(), buf_filled(CodeSpace, NoEntry), buf(), buf(), buf())
+    val u = Ucd(buf_filled(CodeSpace, false), buf_filled(CodeSpace, false), buf_filled(CodeSpace, false), buf_filled(CodeSpace, -1i32),
+        buf_filled(CodeSpace, 0u8))
+
+    read_unicode_data(u, read_text(args[2] + "/UnicodeData.txt").unwrap())
+    read_prop_list(u, read_text(args[2] + "/PropList.txt").unwrap())
+    read_blocks(u, read_text(args[2] + "/Blocks.txt").unwrap())
+
+    val t = Ducet(buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf_filled(CodeSpace, NoEntry), buf(), buf(), buf())
+
+    if fractional
+        val f = Frac(buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf_filled(3, 0u32),
+            buf(), buf(), buf(), buf())
+        val version = read_fractional(f, read_text(args[1]).unwrap())
+        val wm = weight_map(f)
+
+        frac_to_table(f, wm, u, t)
+
+        val out = render(target, version, t, u, args[1]) + render_fractional(f, wm, u)
+
+        write_text(args[3], out).unwrap()
+        println(s"collation: FractionalUCA $version, ${t.key_start.len()} entries, ${out.len} bytes written to ${args[3]}")
+        return
+
     val version = read_allkeys(t, read_text(args[1]).unwrap())
 
     // `allkeys_CLDR.txt` has no `@implicitweights` lines; the CLDR root takes the DUCET's
@@ -104,12 +154,6 @@ main(args: []string)
                 t.iw_lo.push(lo)
                 t.iw_hi.push(hi)
                 t.iw_prim.push(hex(f[1]))
-
-    val u = Ucd(buf_filled(CodeSpace, false), buf_filled(CodeSpace, false), buf_filled(CodeSpace, false), buf_filled(CodeSpace, -1i32))
-
-    read_unicode_data(u, read_text(args[2] + "/UnicodeData.txt").unwrap())
-    read_prop_list(u, read_text(args[2] + "/PropList.txt").unwrap())
-    read_blocks(u, read_text(args[2] + "/Blocks.txt").unwrap())
 
     val out = render(target, version, t, u, args[1])
 
@@ -135,12 +179,17 @@ private range_of(field: string) -> (u32, u32)
         None -> (hex(r), hex(r))
 
 /** A collation element in 31 bits: the primary weight shifted left 15, the secondary shifted left 6,
- * the tertiary shifted left 1, and the variable flag.
+ * the tertiary shifted left 1, and the upper-case bit.
  */
-pack_ce(p: u32, s: u32, t: u32, variable: bool) -> u32
+pack_ce(p: u32, s: u32, t: u32, upper: bool) -> u32
     if p > 0xFFFF || s > 0x1FF || t > 0x1F then die(f"weights ${p}%X.${s}%X.${t}%X do not fit the packed element")
 
-    (p << 15) | (s << 6) | (t << 1) | (if variable then 1u32 else 0u32)
+    (p << 15) | (s << 6) | (t << 1) | (if upper then 1u32 else 0u32)
+
+/** The DUCET tertiary weights of upper-case forms (UTS #10 Table 17's upper-case rows). */
+private is_upper_tertiary(t: u32) -> bool = t match
+    0x08 | 0x09 | 0x0A | 0x0B | 0x0C | 0x0E | 0x11 | 0x12 | 0x1D -> true
+    _ -> false
 
 /** Reads every entry and `@implicitweights` line; answers the `@version`. */
 read_allkeys(t: Ducet, text: string) -> string
@@ -192,7 +241,11 @@ read_allkeys(t: Ducet, text: string) -> string
 
             if w.len != 3 then die(s"an element without three weights in: $line")
 
-            t.ces.push(pack_ce(hex(w[0]), hex(w[1]), hex(w[2]), p.bytes[1] == u8('*')))
+            val (pw, tw) = (hex(w[0]), hex(w[2]))
+
+            // The case of an element with a primary follows from its UCA tertiary weight.
+            t.ces.push(pack_ce(pw, hex(w[1]), tw, pw != 0 && is_upper_tertiary(tw)))
+            t.variable.push(p.bytes[1] == u8('*'))
             m += 1
 
         if m == 0 then die(s"an entry without elements: $line")
@@ -210,6 +263,462 @@ read_allkeys(t: Ducet, text: string) -> string
 
     version
 
+/** FractionalUCA.txt as read, before its weights are mapped. Each element's primary, secondary and
+ * tertiary is a byte string packed left-aligned into a `u32` (`03 02 02` is 0x03020200, an empty
+ * weight 0); the tertiary is kept without its two case bits, which go to `case_bits`. An element
+ * written `[U+4E00, 10]` takes the implicit primary of that Han code point, recorded in `han`.
+ * An entry with a prefix context (`006C | 00B7`) keeps its prefix in `pre_start`/`pre_len`.
+ */
+struct Frac
+    key_start: Buf[u32]
+    key_len: Buf[u32]
+    keys: Buf[u32]
+    pre_start: Buf[u32]
+    pre_len: Buf[u32]
+    ce_start: Buf[u32]
+    ce_len: Buf[u32]
+    p: Buf[u32]
+    s: Buf[u32]
+    t: Buf[u32]
+    case_bits: Buf[u32]
+    han: Buf[u32]
+    pos_name: Buf[string]
+    pos_ce: Buf[u32]
+    fixed: Buf[u32]
+    token_name: Buf[string]
+    token_first: Buf[u32]
+    token_count: Buf[u32]
+    token_leads: Buf[u32]
+
+/** The places in `Frac.fixed` of `[variable top]` and the common secondary and tertiary bytes. */
+const FixedVariableTop: usize = 0
+const FixedSecondaryCommon: usize = 1
+const FixedTertiaryCommon: usize = 2
+
+/** The special reset positions LDML names, in the order the tailoring engine indexes them. */
+val PositionNames = ["first tertiary ignorable", "last tertiary ignorable", "first secondary ignorable",
+    "last secondary ignorable", "first primary ignorable", "last primary ignorable", "first variable",
+    "last variable", "first regular", "last regular", "first implicit", "last implicit", "first trailing",
+    "last trailing"]
+
+/** A field of space-separated hexadecimal bytes, packed left-aligned into a `u32`. */
+private frac_bytes(field: string, line: string) -> u32
+    var v = 0u32
+    var n = 0u32
+
+    for b in field.fields()
+        val x = hex(b)
+
+        if x > 0xFF || n == 4 then die(s"a weight that is not 1 to 4 bytes in: $line")
+
+        v = (v << 8) | x
+        n += 1
+
+    if n == 0 then 0u32 else v << (8 * (4 - n))
+
+/** Reads one element list, `[p, s, t][p, s, t]…` or `[U+XXXX, t]`, into `f`; answers its length. */
+private frac_ces(f: Frac, list: string, line: string) -> u32
+    var m = 0u32
+
+    for piece in list.split("]")
+        val p = piece.trim()
+
+        if p.len == 0 then continue
+        if p.bytes[0] != u8('[') then die(s"malformed element in: $line")
+
+        val w = p[1..<p.len].split(",")
+
+        if w.len <= 3 && w[0].trim().starts_with("U+")
+            // `[U+XXXX, s, t]`, `[U+XXXX, t]` and `[U+XXXX]`: the Han primary with the weights
+            // given; a missing one is common, written as an empty one here.
+            val tb = if w.len >= 2 then frac_bytes(w[w.len - 1], line) else 0u32
+
+            f.han.push(hex(w[0].trim()[2..<w[0].trim().len]))
+            f.p.push(0)
+            f.s.push(if w.len == 3 then frac_bytes(w[1], line) else 0u32)
+            f.t.push(tb & 0x3FFFFFFF)
+            f.case_bits.push(tb >> 30)
+        elif w.len == 3
+            val tb = frac_bytes(w[2], line)
+
+            f.han.push(NoEntry)
+            f.p.push(frac_bytes(w[0], line))
+            f.s.push(frac_bytes(w[1], line))
+            f.t.push(tb & 0x3FFFFFFF)
+            f.case_bits.push(tb >> 30)
+        else
+            die(s"an element without three weights in: $line")
+
+        m += 1
+
+    m
+
+/** Code points separated by spaces. */
+private push_code_points(out: Buf[u32], field: string) -> u32
+    var n = 0u32
+
+    for part in field.fields()
+        out.push(hex(part))
+        n += 1
+
+    n
+
+/** Reads every entry and the directives the tables need; answers the UCA version. */
+read_fractional(f: Frac, text: string) -> string
+    var version = ""
+
+    for whole in text.lines()
+        val line = strip_comment(whole).trim()
+
+        if line.len == 0 then continue
+
+        if line.starts_with("[")
+            if line.starts_with("[UCA version =")
+                version = line["[UCA version =".len..<line.len - 1].trim()
+            elif line.starts_with("[first ") || line.starts_with("[last ")
+                val k = line[1..<line.len].index_of("[").unwrap() + 1
+                val name = line[1..<k].trim()
+                var known = false
+
+                for n in PositionNames
+                    if n == name then known = true
+
+                // The `… in secondary non-ignorable` and `… in primary non-ignorable` lines bound
+                // a level's weights rather than name a reset position; they are not read.
+                if known
+                    f.pos_name.push(name)
+                    f.pos_ce.push(u32(f.p.len()))
+
+                    if frac_ces(f, line[k..<line.len - 1], line) != 1 then die(s"a position with more than one element: $line")
+            elif line.starts_with("[variable top =")
+                f.fixed[FixedVariableTop] = frac_bytes(line["[variable top =".len..<line.len - 1], line)
+            elif line.starts_with("[fixed secondary common byte ")
+                f.fixed[FixedSecondaryCommon] = frac_bytes(line["[fixed secondary common byte ".len..<line.len - 1], line)
+            elif line.starts_with("[fixed tertiary common byte ")
+                f.fixed[FixedTertiaryCommon] = frac_bytes(line["[fixed tertiary common byte ".len..<line.len - 1], line)
+            elif line.starts_with("[reorderingTokens")
+                val parts = line["[reorderingTokens".len..<line.len - 1].fields()
+
+                f.token_name.push(parts[0])
+                f.token_first.push(u32(f.token_leads.len()))
+
+                for i in 1..<parts.len
+                    val eq = parts[i].index_of("=").unwrap()
+
+                    f.token_leads.push(hex(parts[i][0..<eq]))
+
+                f.token_count.push(u32(parts.len - 1))
+            elif !line.starts_with("[radical ") && !line.starts_with("[top_byte") && !line.starts_with("[Unified_Ideograph ") &&
+                    !line.starts_with("[categories") && !line.starts_with("[fixed ")
+                die(s"unknown directive: $line")
+            continue
+
+        val semi = line.index_of(";") match
+            Some(k) -> k
+            None ->
+                die(s"an entry without `;`: $line")
+                0usize
+        val key = line[0..<semi]
+
+        f.key_start.push(u32(f.keys.len()))
+        f.pre_start.push(u32(f.keys.len()))
+
+        key.index_of("|") match
+            Some(bar) ->
+                val np = push_code_points(f.keys, key[0..<bar])
+
+                f.pre_len.push(np)
+                f.key_start[f.key_start.len() - 1] = u32(f.keys.len())
+                f.key_len.push(push_code_points(f.keys, key[bar + 1..<key.len]))
+            None ->
+                f.pre_len.push(0)
+                f.key_len.push(push_code_points(f.keys, key))
+
+        f.ce_start.push(u32(f.p.len()))
+
+        val m = frac_ces(f, line[semi + 1..<line.len], line)
+
+        if m == 0 then die(s"an entry without elements: $line")
+
+        f.ce_len.push(m)
+
+    if version.len == 0 then die("FractionalUCA.txt has no [UCA version] line")
+    if f.fixed[FixedSecondaryCommon] == 0 || f.fixed[FixedTertiaryCommon] == 0 then die("FractionalUCA.txt has no common secondary or tertiary byte")
+    if f.fixed[FixedVariableTop] == 0 then die("FractionalUCA.txt has no [variable top]")
+
+    version
+
+/** The sorted distinct non-zero values of `xs`. */
+private distinct(xs: Buf[u32]) -> Buf[u32]
+    val all = buf[u32]()
+
+    for x in xs
+        if x != 0 then all.push(x)
+
+    all.sort_stable()
+
+    val out = buf[u32]()
+
+    for x in all
+        if out.len() == 0 || out[out.len() - 1] != x then out.push(x)
+
+    out
+
+/** How FractionalUCA's fractional weights become the engine's 16-bit root weights. */
+struct WeightMap
+    prim: Map[u32, u32]
+    sec: Map[u32, u32]
+    ter: Map[u32, u32]
+
+/** The primary every explicit primary below the Han lead byte counts up from: FFFE's `02`. */
+const FracPrimaryBase: u32 = 0x0200
+
+/** The weight the Han group's boundary primary (`82 02 02`) takes, just below the first Han
+ * implicit primary 0xFB40.
+ */
+const FracHanBoundary: u32 = 0xFB3F
+
+/** The common tertiary weight of the fractional root. It is 0x03, not the DUCET's 0x02, because
+ * the root has one tertiary below the common one (small kana's `03`, at 0x02), and a tailoring
+ * tertiary-before the lowest root tertiary needs the weight 0x01 free below it.
+ */
+const FracCommonTertiary: u32 = 0x03
+
+/** Maps every fractional weight to a root weight, preserving order:
+ *
+ * - a primary whose lead byte is below 0x82 (FFFE's `02` up to the last explicit script) is
+ *   0x0200 plus its rank among them, so `02` is 0x0200 and the ranks are dense;
+ * - the Han group's boundary primary `82 02 02` is 0xFB3F, below the Han implicit primaries
+ *   (UTS #10's 0xFB40 and 0xFB80 bases, which order Han as ICU's root does);
+ * - a one-byte primary `E0`…`E4` of the implicit group is 0xFBC0 - (0xE5 - byte), below the
+ *   unassigned implicit primaries from 0xFBC0;
+ * - a trailing primary `EF xx` is 0xFF00 | xx, so U+FFFD is 0xFFFD and U+FFFF 0xFFFF.
+ *
+ * A secondary is 0x20 plus its rank counted from the common byte; a tertiary `FracCommonTertiary`
+ * plus its rank counted from the common byte. Ranks are over the distinct weights the file uses.
+ */
+weight_map(f: Frac) -> WeightMap
+    val wm = WeightMap(map(), map(), map())
+    var rank = FracPrimaryBase
+
+    for p in distinct(f.p)
+        val lead = p >> 24
+        var w = 0u32
+
+        if lead < 0x82
+            if rank == FracPrimaryBase && p != 0x02000000 then die("the lowest primary is not FFFE's 02")
+
+            w = rank
+            rank += 1
+
+            if w >= FracHanBoundary then die("the explicit primaries outgrew the space below the Han implicits")
+        elif p == 0x82020200
+            w = FracHanBoundary
+        elif lead >= 0xE0 && lead <= 0xE4 && (p & 0xFFFFFF) == 0
+            w = 0xFBC0 - (0xE5 - lead)
+        elif lead == 0xEF && (p & 0xFFFF) == 0
+            w = 0xFF00 | ((p >> 16) & 0xFF)
+        else
+            die(f"primary ${p}%08X lies outside the groups the mapping knows")
+
+        wm.prim.put(p, w)
+
+    println(f"collation: ${rank - FracPrimaryBase} explicit primaries, the highest 0x${rank - 1}%04X")
+
+    rank_from_common(f.s, f.fixed[FixedSecondaryCommon], 0x20, 0x1FF, wm.sec, "secondary")
+    rank_from_common(f.t, f.fixed[FixedTertiaryCommon], FracCommonTertiary, 0x1F, wm.ter, "tertiary")
+    wm
+
+/** The packed root weight of a fractional weight; 0 for an empty one. */
+private mapped(m: Map[u32, u32], w: u32) -> u32 = if w == 0 then 0u32 else m.get(w).unwrap()
+
+/** Appends one element of the fractional root to `t`, two for a `[U+XXXX, t]` element; answers
+ * how many. An element is variable when its primary lies above FFFE's `02` and at or below
+ * `[variable top]`; it is upper case when it has a primary and FractionalUCA's case bits say
+ * upper (the root has no mixed case).
+ */
+private pack_frac_ce(f: Frac, wm: WeightMap, u: Ucd, t: Ducet, i: usize) -> u32
+    val ter = mapped(wm.ter, f.t[i])
+    val upper = f.case_bits[i] == 2
+
+    if f.case_bits[i] == 1 || f.case_bits[i] == 3 then die("an element of the root with mixed or unknown case bits")
+
+    if f.han[i] != NoEntry
+        val cp = f.han[i]
+        val han_ter = if ter == 0 then FracCommonTertiary else ter
+        val (prim, origin) = implicit_of(t, u, cp)
+
+        if prim == 0 || !u.unified[usize(cp)] then die(f"U+${cp}%04X is no Han ideograph")
+
+        val han_sec = if f.s[i] == 0 then 0x20u32 else mapped(wm.sec, f.s[i])
+
+        t.ces.push(pack_ce(prim, han_sec, han_ter, upper))
+        t.variable.push(false)
+        t.ces.push(pack_ce((cp - origin) | 0x8000, 0, 0, false))
+        t.variable.push(false)
+        return 2
+
+    val p = f.p[i]
+
+    t.ces.push(pack_ce(mapped(wm.prim, p), mapped(wm.sec, f.s[i]), ter, upper && p != 0))
+    t.variable.push(p > 0x02000000 && p <= f.fixed[FixedVariableTop])
+    1
+
+/** Fills `t`, the table `render` writes, from the fractional root: each entry's elements mapped
+ * through `wm`. An entry with a prefix context becomes the contraction of its prefix and its
+ * characters, mapping to the prefix's own elements and then the entry's; the prefixes the root
+ * has (`L|·`) are starters, so this weighs every text the same as matching the prefix.
+ */
+frac_to_table(f: Frac, wm: WeightMap, u: Ucd, t: Ducet)
+    val own = buf_filled(CodeSpace, NoEntry)
+
+    for e in 0..<f.key_start.len()
+        if f.key_len[e] == 1 && f.pre_len[e] == 0
+            val cp = usize(f.keys[usize(f.key_start[e])])
+
+            if own[cp] != NoEntry then die(f"U+${cp}%04X has two entries")
+
+            own[cp] = u32(e)
+
+    for e in 0..<f.key_start.len()
+        val ix = u32(t.key_start.len())
+        val np = usize(f.pre_len[e])
+        val nk = usize(f.key_len[e])
+
+        // `FDD0 x` lines carry weights for ICU's builder (the numeric lead byte, the reserved
+        // reorder boundaries, special secondaries and tertiaries) and are no mappings: in the
+        // root, as in CLDR's conformance files, U+FDD0 is an unassigned code point. Their weights
+        // still take part in the ranks.
+        if np == 0 && f.keys[usize(f.key_start[e])] == 0xFDD0 then continue
+
+        t.key_start.push(u32(t.keys.len()))
+
+        for k in 0..<np do t.keys.push(f.keys[usize(f.pre_start[e]) + k])
+        for k in 0..<nk do t.keys.push(f.keys[usize(f.key_start[e]) + k])
+
+        t.key_len.push(u32(np + nk))
+        t.ce_start.push(u32(t.ces.len()))
+
+        var m = 0u32
+
+        for k in 0..<np
+            val pe = own[usize(f.keys[usize(f.pre_start[e]) + k])]
+
+            if pe == NoEntry then die("a prefix without an entry of its own")
+
+            for i in 0..<usize(f.ce_len[usize(pe)]) do m += pack_frac_ce(f, wm, u, t, usize(f.ce_start[usize(pe)]) + i)
+
+        for i in 0..<usize(f.ce_len[e]) do m += pack_frac_ce(f, wm, u, t, usize(f.ce_start[e]) + i)
+
+        t.ce_len.push(m)
+
+        if np + nk == 1 then t.single[usize(t.keys[usize(t.key_start[usize(ix)])])] = ix
+
+/** The tables only the fractional root has: the special reset positions, the primary range of
+ * each lead byte, and the reorder groups' lead bytes.
+ */
+render_fractional(f: Frac, wm: WeightMap, u: Ucd) -> string
+    val pos: Buf[u64] = buf()
+
+    for name in PositionNames
+        var at = NoEntry
+
+        for k in 0..<f.pos_name.len()
+            if f.pos_name[k] == name then at = f.pos_ce[k]
+
+        if at == NoEntry then die(s"FractionalUCA.txt has no [$name] line")
+
+        val t = Ducet(buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf())
+        val u = Ucd(buf(), buf(), buf(), buf(), buf())
+
+        pack_frac_ce(f, wm, u, t, usize(at))
+        pos.push(u64(t.ces[0]))
+
+    val lead_lo: Buf[u64] = buf_filled(256, 0u64)
+    val lead_hi: Buf[u64] = buf_filled(256, 0u64)
+
+    for p in distinct(f.p)
+        val lead = usize(p >> 24)
+        val w = u64(wm.prim.get(p).unwrap())
+
+        if lead_lo[lead] == 0 || w < lead_lo[lead] then lead_lo[lead] = w
+        if w > lead_hi[lead] then lead_hi[lead] = w
+
+    // The group boundaries: each `FDD1 x` contraction's primary, the first of the group whose
+    // representative character x is, ascending.
+    val starts: Buf[u64] = buf()
+    val reps: Buf[u64] = buf()
+    val kinds: Buf[u64] = buf()
+
+    for e in 0..<f.key_start.len()
+        if f.key_len[e] != 2 || f.pre_len[e] != 0 || f.keys[usize(f.key_start[e])] != 0xFDD1 then continue
+
+        val rep = f.keys[usize(f.key_start[e]) + 1]
+        val w = u64(mapped(wm.prim, f.p[usize(f.ce_start[e])]))
+
+        if starts.len() > 0 && w < starts[starts.len() - 1] then die("the group boundaries are not ascending")
+
+        starts.push(w)
+        reps.push(u64(rep))
+        kinds.push(u64(u.group_kind[usize(rep)]))
+
+    val index: Buf[u64] = buf()
+    val leads: Buf[u64] = buf()
+
+    for k in 0..<f.token_name.len()
+        index.push((u64(f.token_first[k]) << 8) | u64(f.token_count[k]))
+
+    for b in f.token_leads do leads.push(u64(b))
+
+    println(s"collation: ${pos.len()} reset positions, ${starts.len()} group boundaries, ${f.token_name.len()} reorder tokens over ${leads.len()} lead bytes")
+
+    var sb = str_builder()
+
+    sb.push("/** The common tertiary weight; the DUCET's is 0x02. */\n")
+    sb.push(f"private[collation] const CcolCommonTertiary: u32 = 0x${FracCommonTertiary}%02X\n\n")
+    emit(&sb, "ccol_positions", "u32", 8, pos,
+         "The packed root elements of the special reset positions, from FractionalUCA's `[first …]` and\n * `[last …]` lines: tertiary, secondary and primary ignorable, variable, regular, implicit and\n * trailing, each first then last.")
+    emit(&sb, "ccol_group_start", "u32", 4, starts,
+         "The first primary of each reorder group, ascending: the primary of FractionalUCA's\n * group-boundary contraction `FDD1 x`. A group ends just below the next one's start.")
+    emit(&sb, "ccol_group_char", "u32", 5, reps, "Each group's representative character, the x of its `FDD1 x`.")
+    emit(&sb, "ccol_group_kind", "u8", 1, kinds,
+         "Each group's kind by its representative's General Category: 1 space, 2 punctuation, 3 symbol,\n * 4 currency, 5 digit, 0 a script.")
+    emit(&sb, "ccol_lead_low", "u32", 4, lead_lo,
+         "For each fractional lead byte, the lowest root primary of its explicit primaries; 0 for none.\n * A reorder group's primaries are those of its lead bytes, and the Han group's also the Han\n * implicit primaries.")
+    emit(&sb, "ccol_lead_high", "u32", 4, lead_hi, "For each fractional lead byte, the highest root primary of its explicit primaries.")
+
+    sb.push("/** The reorder codes of the root, as FractionalUCA's `[reorderingTokens]` name them: scripts (ISO\n")
+    sb.push(" * 15924) and the special groups (`SPACE`, `PUNCTUATION`, `SYMBOL`, `CURRENCY`, `DIGIT`, …). */\n")
+    sb.push("private[collation] val ccol_reorder_names = [")
+
+    for k in 0..<f.token_name.len()
+        if k > 0
+            sb.push(",")
+            if k % 10 == 0 then sb.push("\n    ") else sb.push(" ")
+        sb.push(s"\"${f.token_name[k]}\"")
+
+    sb.push("]\n\n")
+    emit(&sb, "ccol_reorder_index", "u32", 4, index,
+         "Each reorder code's lead bytes in `ccol_reorder_leads`, first << 8 | count.")
+    emit(&sb, "ccol_reorder_leads", "u8", 2, leads, "The fractional lead bytes of each reorder code, ascending.")
+    sb.finish()
+
+/** Maps each distinct weight of `xs` to `base` plus its rank counted from `common`. */
+private rank_from_common(xs: Buf[u32], common: u32, base: u32, max: u32, wmap: Map[u32, u32], name: string)
+    val ds = distinct(xs)
+    var at = ds.len()
+
+    for i in 0..<ds.len()
+        if ds[i] == common then at = i
+
+    if at == ds.len() then die(s"the common $name byte is never used")
+    if at >= usize(base) then die(s"too many $name weights below the common one")
+    if u32(ds.len() - at) + base - 1 > max then die(s"too many $name weights for the packed element")
+
+    for i in 0..<ds.len() do wmap.put(ds[i], base + u32(i) - u32(at))
+
+    println(s"collation: ${ds.len()} $name weights, $at below the common one")
+
 /** Assigned code points, the `First>`/`Last>` range rows included, and the value of each decimal
  * digit (General Category `Nd`).
  */
@@ -223,6 +732,8 @@ read_unicode_data(u: Ucd, text: string)
         val cp = usize(hex(f[0]))
 
         if f[2] == "Nd" then u.digit[cp] = i32(parse_int_base(f[6], 10).unwrap())
+
+        u.group_kind[cp] = group_of_category(f[2])
 
         if f[1].ends_with(", First>")
             first = cp
@@ -353,8 +864,9 @@ render(target: Target, version: string, t: Ducet, u: Ucd, source_file: string) -
         val s = t.keys[ks]
 
         if root_of[usize(s)] == NoEntry
-            if t.single[usize(s)] == NoEntry then die(f"contraction starter U+${s}%04X has no entry of its own")
-
+            // A starter with no entry of its own (FractionalUCA's U+FDD0 and U+FDD1, which start
+            // only its boundary contractions) has a root with no list: alone it takes implicit
+            // weights.
             root_of[usize(s)] = u32(tr.cp.len())
             tr.cp.push(s)
             tr.entry.push(t.single[usize(s)])
@@ -421,9 +933,9 @@ render(target: Target, version: string, t: Ducet, u: Ucd, source_file: string) -
     for cp in 0..<CodeSpace
         val e = t.single[cp]
 
-        if e == NoEntry then continue
+        if e == NoEntry && root_of[cp] == NoEntry then continue
 
-        if t.ce_len[usize(e)] > max_ces then max_ces = t.ce_len[usize(e)]
+        if e != NoEntry && t.ce_len[usize(e)] > max_ces then max_ces = t.ce_len[usize(e)]
 
         if root_of[cp] != NoEntry
             var r = 0u64
@@ -449,17 +961,18 @@ render(target: Target, version: string, t: Ducet, u: Ucd, source_file: string) -
     var var_lo = 0xFFFFu32
     var var_hi = 0u32
 
-    for c in t.ces
-        if (c & 1) != 0
-            val p = c >> 15
+    for k in 0..<t.ces.len()
+        if t.variable[k]
+            val p = t.ces[k] >> 15
 
             if p < var_lo then var_lo = p
             if p > var_hi then var_hi = p
 
-    for c in t.ces
-        val p = c >> 15
+    // Every element in the range is variable, so the range alone decides it.
+    for k in 0..<t.ces.len()
+        val p = t.ces[k] >> 15
 
-        if (c & 1) == 0 && p != 0 && p >= var_lo && p <= var_hi then die(f"primary ${p}%04X is not variable and lies among the variable ones")
+        if !t.variable[k] && p != 0 && p >= var_lo && p <= var_hi then die(f"primary ${p}%04X is not variable and lies among the variable ones")
 
     // The implicit-weight ranges, merged runs of code points with the same weights.
     val im_lo: Buf[u64] = buf()
@@ -521,7 +1034,7 @@ render(target: Target, version: string, t: Ducet, u: Ucd, source_file: string) -
     val cap = p[0..<1].to_upper() + p[1..<p.len]
     val leaf = target.name.split(".")
     val out_file = target.name.replace_all(".", "/") + "/" + leaf[leaf.len - 1] + ".sysl"
-    val kind = if p == "ccol" then " cldr tests/data/collation/allkeys.txt" else ""
+    val kind = if p == "ccol" then " cldr" elif p == "kcol" then " cldrkeys tests/data/collation/allkeys.txt" else ""
 
     sb.push(s"module ${target.name}\n\n")
     sb.push(s"// The Unicode Collation Algorithm's root tables, generated from the ${target.source} version\n")
@@ -535,8 +1048,22 @@ render(target: Target, version: string, t: Ducet, u: Ucd, source_file: string) -
     sb.push("// (`LICENSE-UNICODE`).\n")
     sb.push("//\n")
     sb.push("// A collation element (CE) is packed into 31 bits: primary << 15 | secondary << 6 | tertiary << 1\n")
-    sb.push("// | variable, the last bit set for an element DUCET marks `*`.\n")
+    sb.push("// | upper, the last bit set for an upper-case element with a primary. An element is variable when\n")
+    sb.push("// its primary lies in `UcolVariableLow`..`UcolVariableHigh`.\n")
     sb.push("//\n")
+
+    if p == "ccol"
+        sb.push("// FractionalUCA's weights are byte strings; each is mapped to a 16-bit weight in the same order.\n")
+        sb.push("// An explicit primary below the Han lead byte 82 is 0x0200 plus its rank (FFFE's `02` is\n")
+        sb.push("// 0x0200); the Han boundary `82 02 02` is 0xFB3F, below the Han implicit primaries; a one-byte\n")
+        sb.push("// implicit-group primary `E0`..`E4` is 0xFBC0 - (0xE5 - byte); a trailing primary `EF xx` is\n")
+        sb.push("// 0xFF00 | xx. A secondary is 0x20 plus its rank from the common byte, a tertiary 0x03 (the\n")
+        sb.push("// common tertiary, `CcolCommonTertiary`) plus its rank from the common byte; the case bits\n")
+        sb.push("// become the upper bit. U+FDD0 contractions are weights for ICU's builder and are left out.\n")
+        sb.push("// An element is variable when its fractional primary is above `02` and at or below\n")
+        sb.push("// `[variable top]`.\n")
+        sb.push("//\n")
+
     sb.push("// A code point's trie value is `ucol_stage2[ucol_stage1[cp >> 6] * 64 + (cp & 63)]` below\n")
     sb.push("// `UcolTrieLimit`, and 0 from it up. The value says:\n")
     sb.push("//   0                  no entry: the code point takes implicit weights;\n")

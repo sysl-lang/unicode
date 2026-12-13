@@ -21,6 +21,11 @@ private two(a: u32, b: u32) -> Buf[u32]
 
 private hexv(s: string) -> u32 = u32(parse_int_base(s.trim(), 16).unwrap())
 
+/** The DUCET tertiary weights of upper-case forms (UTS #10 Table 17's upper-case rows). */
+private is_upper_uca(t: u32) -> bool = t match
+    0x08 | 0x09 | 0x0A | 0x0B | 0x0C | 0x0E | 0x11 | 0x12 | 0x1D -> true
+    _ -> false
+
 @test
 the_tables_are_for_ducet_18()
     assert_eq(ucol_version, "18.0.0")
@@ -40,9 +45,24 @@ an_element_packs_and_unpacks_each_weight()
     assert_eq(primary(ce), 0xFFFFu32)
     assert_eq(secondary(ce), 0x1FFu32)
     assert_eq(tertiary(ce), 0x1Fu32)
-    assert(is_variable(ce))
+    assert(is_upper(ce))
     assert_eq(element(0, 0, 0, false), 0u32)
+    assert(!is_upper(element(0x2485, 0x20, 0x02, false)))
     assert(!is_variable(element(0x2485, 0x20, 0x02, false)))
+
+@test
+variability_is_the_primary_range_and_case_is_the_last_bit()
+    assert(is_variable(element(variable_low, 0x20, 0x02, false)))
+    assert(is_variable(element(variable_high, 0x20, 0x02, true)))
+    assert(!is_variable(element(variable_low - 1, 0x20, 0x02, false)))
+    assert(!is_variable(element(variable_high + 1, 0x20, 0x02, false)))
+    assert(!is_variable(element(0, 0x20, 0x02, false)))
+    assert(is_upper(elements(0x41)[0]))
+    assert(!is_upper(elements(0x61)[0]))
+    assert(is_upper(root_tables(Cldr).elements(0x41)[0]))
+    assert(!is_upper(root_tables(Cldr).elements(0x61)[0]))
+    // A secondary element is lower, whatever its tertiary.
+    assert(!is_upper(elements(0x301)[0]))
 
 @test
 a_plain_letter_is_one_element()
@@ -69,7 +89,8 @@ the_longest_expansion_has_the_maximum_length_and_carries_variable_elements()
     assert_eq(u32(e.len()), max_expansion)
     assert_eq(e.len(), 18)
     assert(e[0] == element(0x2C1C, 0x20, 0x1A, false))
-    assert(e[3] == element(0x0209, 0x20, 0x1A, true))
+    assert(e[3] == element(0x0209, 0x20, 0x1A, false))
+    assert(is_variable(e[3]))
     assert(e[17] == element(0x2C66, 0x20, 0x1A, false))
 
 @test
@@ -83,8 +104,8 @@ a_completely_ignorable_code_point_is_one_zero_element()
 a_contraction_starter_keeps_its_own_mapping()
     assert(is_contraction_starter(0x4C))
     assert((trie_value(0x4C) & UcolSingle) == 0)
-    assert(elements(0x4C) == one(element(0x25DB, 0x20, 0x08, false)))
-    assert(entry([0x4Cu32]).unwrap() == one(element(0x25DB, 0x20, 0x08, false)))
+    assert(elements(0x4C) == one(element(0x25DB, 0x20, 0x08, true)))
+    assert(entry([0x4Cu32]).unwrap() == one(element(0x25DB, 0x20, 0x08, true)))
     assert(node_elements(contraction_root(0x4C).unwrap()) == elements(0x4C))
 
 @test
@@ -97,7 +118,7 @@ a_code_point_that_starts_no_contraction_has_no_root()
 
 @test
 a_two_code_point_contraction_is_found()
-    val want = two(element(0x25DB, 0x20, 0x08, false), element(0x0000, 0x11F, 0x02, false))
+    val want = two(element(0x25DB, 0x20, 0x08, true), element(0x0000, 0x11F, 0x02, false))
     assert(node_elements(contraction([0x4Cu32, 0xB7]).unwrap()) == want)
     assert(entry([0x4Cu32, 0xB7]).unwrap() == want)
     val root = contraction_root(0x4C).unwrap()
@@ -227,8 +248,10 @@ the_implicit_ranges_are_sorted_disjoint_and_split_at_0x8000_for_han()
 the_variable_boundary_is_the_first_and_last_variable_element()
     assert_eq(variable_low, 0x0201u32)
     assert_eq(variable_high, 0x221Fu32)
-    assert(elements(0x09) == one(element(0x0201, 0x20, 0x02, true)))
-    assert(elements(0xFFFC) == one(element(0x221F, 0x20, 0x02, true)))
+    assert(elements(0x09) == one(element(0x0201, 0x20, 0x02, false)))
+    assert(elements(0xFFFC) == one(element(0x221F, 0x20, 0x02, false)))
+    assert(is_variable(elements(0x09)[0]))
+    assert(is_variable(elements(0xFFFC)[0]))
     assert(!is_variable(elements(0x61)[0]))
 
 @test
@@ -292,7 +315,10 @@ every_allkeys_entry_reads_back_from_the_tables()
             val p = piece.trim()
             if p.len == 0 then continue
             val w = p[2..<p.len].split(".")
-            want.push(element(hexv(w[0]), hexv(w[1]), hexv(w[2]), p.bytes[1] == u8('*')))
+            val (pw, tw) = (hexv(w[0]), hexv(w[2]))
+            val ce = element(pw, hexv(w[1]), tw, pw != 0 && is_upper_uca(tw))
+            want.push(ce)
+            assert_eq(is_variable(ce), p.bytes[1] == u8('*'), line)
 
         assert(entry(cps.view()).unwrap() == want, line)
 
