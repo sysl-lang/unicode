@@ -184,7 +184,11 @@ every_error_reason_and_its_offset()
     assert(reason_of("[import de]") == ImportUnresolved)
     assert(reason_of("[reorder Grek Xyzw]") == UnknownReorderCode)
     assert(reason_of("[reorder Grek Greek]") == DuplicateReorderCode)
-    assert(reason_of("[reorder default Grek]") == ReorderDefaultNotAlone)
+    // ICU's rule parser knows no `default` code; only the API's reordering takes it.
+    assert(reason_of("[reorder default Grek]") == UnknownReorderCode)
+    assert(reason_of("[reorder default]") == UnknownReorderCode)
+    assert(reason_of("[reorder DEFAULT]") == UnknownReorderCode)
+    assert(reason_of("[reorder Grek default]") == UnknownReorderCode)
     assert(reason_of("&\\U000E0080 < x") == UnassignedReset)
     assert_eq(offset_of("&a < x\n&b < 'y"), 12)
 

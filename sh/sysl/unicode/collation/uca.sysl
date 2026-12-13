@@ -57,8 +57,9 @@ enum MaxVariable
  *   or 5, `Identical`: every level, then the NFD code points as a last tie-break.
  * - `alternate`: variable weighting, `Alternate`.
  * - `backwards_secondary` (`kb`): level 2 compared from the end of the string, as French does.
- * - `case_level` (`kc`): a level between 2 and 3 holding only the case of each primary element,
- *   1 for lower or uncased, 2 for upper (reversed by `case_first == Upper`).
+ * - `case_level` (`kc`): a level between 2 and 3 holding only cases, as ICU writes it: of each
+ *   primary element at strength 1, of each element with a secondary weight above it; 1 for lower
+ *   or uncased, 2 mixed, 3 upper (reversed by `case_first == Upper`).
  * - `case_first` (`kf`): the case rank placed above each tertiary weight.
  * - `numeric` (`kn`): runs of decimal digits (General Category Nd, any script) compare by numeric
  *   value, as CLDR and ICU do: a digit's script and leading zeros make no difference below the
@@ -136,17 +137,19 @@ private[collation] case_of(ce: u128) -> u32
     if explicit != 0 then return explicit - 1
     if wide_primary(ce) == 0 && wide_secondary(ce) == 0 && wide_tertiary(ce) != 0 then CaseUpper else CaseLower
 
-/** The case rank placed above a tertiary weight under `case_first` (ICU's tertiary case bits):
- * lower first ranks lower, mixed, upper as 1, 2, 3; upper first ranks a primary element's upper,
- * mixed, lower as 0, 1, 3, and leaves secondary and tertiary ignorables at 1, 2, 3, so a tertiary
- * ignorable sorts with the lower-case letters, after them by its tertiary weight.
+/** The case rank placed above a tertiary weight under `case_first`, as ICU's CollationCompare
+ * turns its case bits (lower 00, mixed 01, upper 10) into the high bits of the tertiary weight:
+ * lower first keeps them, ranking lower, mixed, upper as 1, 2, 3; upper first flips them on an
+ * element with a secondary weight (`t ^ 0xC000`: upper, mixed, lower as 1, 2, 3) and raises them by
+ * one on a tertiary ignorable (`t + 0x4000`: lower, mixed, upper as 1, 2, 3), so a tertiary
+ * ignorable, which is upper case, keeps the highest rank.
  */
-private[collation] tertiary_case_rank(c: u32, has_primary: bool, first: CaseFirst) -> u128
-    if first == Upper && has_primary then return if c == CaseUpper then 0 elif c == CaseMixed then 1 else 3
+private[collation] tertiary_case_rank(c: u32, has_secondary: bool, first: CaseFirst) -> u128
+    if first == Upper && has_secondary then return u128(3 - c)
     u128(c + 1)
 
-/** The case level's weight of a primary element: lower, mixed, upper as 1, 2, 3, reversed when
- * upper case sorts first.
+/** The case level's weight of an element: lower, mixed, upper as 1, 2, 3, reversed when upper
+ * case sorts first.
  */
 private[collation] case_level_weight(c: u32, first: CaseFirst) -> u128 = if first == Upper then u128(3 - c) else u128(c + 1)
 
@@ -322,9 +325,13 @@ private struct CeCursor
 
         val c = case_of(ce)
 
-        if t != 0 && opts.case_first != Off then w3 |= tertiary_case_rank(c, p != 0, opts.case_first) << 22
+        if t != 0 && opts.case_first != Off then w3 |= tertiary_case_rank(c, s != 0, opts.case_first) << 22
 
-        val wc = if p != 0 && opts.case_level then case_level_weight(c, opts.case_first) else 0
+        // ICU's case level: at strength 1 the primary elements' cases, otherwise every element
+        // with a secondary weight. The continuation of an implicit pair (no tertiary) is one
+        // element with its lead in ICU's 32-bit primaries, so it adds none.
+        val counted = if opts.strength == 1 then p != 0 else s != 0
+        val wc = if t != 0 && counted && opts.case_level then case_level_weight(c, opts.case_first) else 0
 
         u128(p) | (u128(s) << 32) | (w3 << 64) | (wc << 88) | (u128(q) << 96)
 

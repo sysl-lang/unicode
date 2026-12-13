@@ -1,6 +1,6 @@
 module sh.sysl.unicode.collation
 
-import sysl.buf.{Buf, buf}
+import sysl.buf.{Buf, buf, buf_filled}
 import sysl.container.{Map, map}
 import sysl.text.from_utf8
 import sh.sysl.unicode.collation.data.*
@@ -59,12 +59,12 @@ enum TailoringReason
     ImportUnresolved
     /** `[import]`s nested more than eight deep, as an import cycle makes them. */
     ImportTooDeep
-    /** `[reorder]` with a code that is neither a special reorder code nor a Script value. */
+    /** `[reorder]` with a code that is neither a special reorder code nor a Script value;
+     * `default` among them, as ICU's rule parser refuses it.
+     */
     UnknownReorderCode
     /** `[reorder]` naming one reorder group twice (`ReorderReason.DuplicateCode`). */
     DuplicateReorderCode
-    /** `[reorder]` with `default` and other codes. */
-    ReorderDefaultNotAlone
     /** A reset to an unassigned code point, whose implicit weight has no room after it. */
     UnassignedReset
 
@@ -120,9 +120,20 @@ struct Collation
     private tail: TailTable
     private wide: bool
     private quaternary: bool
-    private weigher(self) -> Weigher =
-        weigher_over(self.options, root_tables(self.options.root), self.tail, self.tail.entries.len() > 0, self.wide,
-            self.quaternary)
+    /** The reordering the rules or the locale chose, which `default` in `options.reorder` restores. */
+    private own_reorder: Reordering
+    private weigher(self) -> Weigher
+        var o = self.options
+        if o.reorder.is_default() then o.reorder = self.own_reorder
+        weigher_over(o, root_tables(o.root), self.tail, self.tail.entries.len() > 0, self.wide, self.quaternary)
+
+    /** The tailored mappings' size as a compiled table would store it: per entry its code points
+     * (4 bytes each), elements (8 bytes each) and an 8-byte header.
+     */
+    private[collation] table_bytes(self) -> usize
+        var n = 0usize
+        for e in self.tail.entries do n += 8 + 4 * (e.cps.len() + e.prefix.len()) + 8 * e.ces.len()
+        n
 
     /** Whether the rules tailored anything; with nothing tailored, keys are the root's keys. */
     is_tailored(self) -> bool = self.wide
@@ -159,6 +170,39 @@ tailor_with_imports(rules: string, root: Root, resolver: &Fn(string, string) -> 
     b.load(rules)
     b.parse()?
     b.finish()
+
+/** The root's free gap `[lo, hi)`: the longest run of 16-bit root primaries below the lowest
+ * implicit one that no root element, group boundary or special position has. On the CLDR root it
+ * lies between the last regular primary and the Han group's boundary.
+ */
+private[collation] root_gap(t: RootTables) -> (u32, u32)
+    var top = 0xFFFFu32
+    for p in t.implicit_prim
+        if p < top then top = p
+    val used = buf_filled(usize(top) + 1, false)
+    used[usize(top)] = true
+    // The element after an implicit lead (`FB40 8xxx`) is the pair's second half, whose
+    // primary is never compared with a root primary: it is not a use.
+    for list in [t.ces, t.ctr_ces]
+        var after_lead = false
+        for ce in list
+            val p = primary(ce)
+            if !after_lead && p < top then used[usize(p)] = true
+            after_lead = !after_lead && p >= top && p < TrailingPrimary
+    for ce in t.positions
+        if primary(ce) < top then used[usize(primary(ce))] = true
+    for g in t.group_start
+        if g < top then used[usize(g)] = true
+
+    var best = (0u32, 0u32)
+    var run = 0u32
+    for r in 1..usize(top)
+        if !used[r]
+            if run == 0 then run = u32(r)
+        elif run != 0
+            if u32(r) - run > best.1 - best.0 then best = (run, u32(r))
+            run = 0
+    best
 
 private const Common2: u32 = 0x20
 private const KRoot: u8 = 0
@@ -639,14 +683,16 @@ private struct Builder
 
         if eq_ascii(key, "reorder")
             val codes = buf[string]()
-            for k in 1..<words.len() do codes.push(to_string(words[k]))
+            for k in 1..<words.len()
+                val code = to_string(words[k])
+                // `default` names a collation's own reordering, which rules cannot refer to:
+                // ICU's rule parser refuses it as an unknown code.
+                if code.eq_fold("default") then return err(UnknownReorderCode, start)
+                codes.push(code)
             reordering(codes.view()) match
                 Ok(r) -> self.opts.reorder = r
                 Err(e) ->
-                    val why = e.reason match
-                        UnknownCode -> UnknownReorderCode
-                        DuplicateCode -> DuplicateReorderCode
-                        DefaultNotAlone -> ReorderDefaultNotAlone
+                    val why = if e.reason == DuplicateCode then DuplicateReorderCode else UnknownReorderCode
                     return err(why, start)
             return Ok(())
 
@@ -690,10 +736,18 @@ private struct Builder
 
         while i + 3 < tag.len()
             if (tag[i] == 0x63 && tag[i + 1] == 0x6F && tag[i + 2] == 0x2D) || (tag[i] == 0x3D)
-                i += if tag[i] == 0x3D then 1 else 3
-                while i < tag.len() && tag[i] != 0x2D && tag[i] != 0x3B
-                    kind.push(tag[i])
-                    i += 1
+                val legacy = tag[i] == 0x3D
+                i += if legacy then 1 else 3
+                // A type may span several value subtags (`co-private-kana`); a subtag of fewer
+                // than three characters is the next key or singleton.
+                loop
+                    var j = i
+                    while j < tag.len() && tag[j] != 0x2D && tag[j] != 0x3B do j += 1
+                    if j - i < 3 && kind.len() > 0 then break
+                    if kind.len() > 0 then kind.push(0x2D)
+                    for k in i..<j do kind.push(tag[k])
+                    i = j + 1
+                    if legacy || j >= tag.len() || tag[j] == 0x3B then break
                 break
             i += 1
 
@@ -1197,7 +1251,7 @@ private struct Builder
         p != 0 && (p >> 16) >= self.tables.variable_low && (p >> 16) <= self.tables.variable_high
 
     /** Gives every node of one list its wide element. */
-    private assign(*self, head: u32, boundaries: (u32, u32)) -> Result[unit, TailoringError]
+    private assign(*self, head: u32, boundaries: (u32, u32), gap: (u32, u32)) -> Result[unit, TailoringError]
         val common3 = self.tables.common_tertiary
         var cur = [self.weight[usize(head)] << 16, Common2 << 16, common3 << 16, 0u32]
         var seen = [true, false, false, false]
@@ -1215,7 +1269,16 @@ private struct Builder
                 if n == 2 && cur[0] == 0 && cur[1] == 0 then cur[1] = boundaries.0
                 if n == 3 && cur[0] == 0 && cur[1] == 0 && cur[2] == 0 then cur[2] = boundaries.1
                 if n < 4 && cur[n - 1] == 0 then cur[n - 1] = 1 << 16
-                if (cur[n - 1] & 0xFFFF) == 0xFFFF then return err(GapOverflow, 0)
+                // A primary tailored after the last primary below the root's free gap (the last
+                // regular one) takes its weights in the gap, carrying from one free root weight to
+                // the next: zh's pinyin and stroke orders place some 40,000 and 100,000 Han there.
+                // The gap belongs to the Han reorder group, as ICU's tailorings after
+                // `[last regular]` belong to it.
+                if n == 1 && (cur[0] >> 16) + 1 == gap.0 && gap.0 < gap.1 then cur[0] = gap.0 << 16
+                if (cur[n - 1] & 0xFFFF) == 0xFFFF
+                    val r = (cur[0] >> 16) + 1
+                    if n != 1 || r < gap.0 || r >= gap.1 then return err(GapOverflow, 0)
+                    cur[0] = r << 16
                 cur[n - 1] += 1
             elif k == KBefore
                 var count = 0u32
@@ -1253,8 +1316,9 @@ private struct Builder
         var tailored = false
 
         val boundaries = ce_boundaries(self.tables)
+        val gap = if self.heads.len() > 0 then root_gap(self.tables) else (0u32, 0u32)
         for h in self.heads
-            self.assign(h, boundaries)?
+            self.assign(h, boundaries, gap)?
 
         for k in self.kind
             if k == KTail then tailored = true
@@ -1265,7 +1329,7 @@ private struct Builder
             for ce in x.ces do ces.push(if is_temp(ce) then self.node_ce[usize(temp_index(ce))] | (ce & CaseMask) else ce)
             self.tail.entries[e] = TailEntry(x.prefix, x.cps, ces, x.next)
 
-        Ok(Collation(self.opts, self.tail, tailored, self.quaternary))
+        Ok(Collation(self.opts, self.tail, tailored, self.quaternary, self.opts.reorder))
 
 /** The wide secondary and tertiary CE boundaries: the middle of the sub-weight range above the
  * highest secondary any element with a primary has, and above the highest tertiary any element

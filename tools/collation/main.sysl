@@ -4,6 +4,7 @@
 //   collation <allkeys.txt> <ucd dir> <out.sysl>                             the DUCET
 //   collation <FractionalUCA.txt> <ucd dir> <out.sysl> cldr                  the CLDR root
 //   collation <allkeys_CLDR.txt> <ucd dir> <out.sysl> cldrkeys <allkeys.txt> CLDR's UCA-form root
+//   collation locales <cldr common dir> <out.sysl> <cldr version>            CLDR's per-locale tailorings (locales.sysl)
 //
 // `<allkeys.txt>` is the DUCET of the pinned version, from https://www.unicode.org/Public/<version>/uca/
 // (vendored as `tests/data/collation/allkeys.txt`). `FractionalUCA.txt` is ICU's root collation of the
@@ -111,6 +112,10 @@ struct Target
     source: string
 
 main(args: []string)
+    if args.len == 5 && args[1] == "locales"
+        run_locales(args[2], args[3], args[4])
+        return
+
     val fractional = args.len == 5 && args[4] == "cldr"
 
     if !(args.len == 4 || fractional || (args.len == 6 && args[4] == "cldrkeys"))

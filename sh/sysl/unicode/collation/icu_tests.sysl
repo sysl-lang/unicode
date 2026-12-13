@@ -2,7 +2,7 @@ module sh.sysl.unicode.collation
 @tests
 
 import sysl.buf.{Buf, buf}
-import sysl.text.from_utf8
+import sysl.text.{from_utf8, to_lower}
 
 // ICU's collationtest.txt, the data-driven collation tests of ICU4C: every `@ rules` block is built
 // with `tailor` over the CLDR root and every `* compare` line after it is checked — the order, the
@@ -84,7 +84,27 @@ private line_holds(c: Collation, rel: string, a: Buf[u32], b: Buf[u32]) -> bool
     val want: u8 = if rel == "<1" then 1 elif rel == "<2" then 2 elif rel == "<c" then 6 elif rel == "<3" then 3 elif rel == "<4" then 4 else 5
     difference_level(c, a.view(), b.view()) == want
 
-private no_rules(lang: string, kind: string) -> Option[string] = None
+/** An ICU locale ID with `@key=value;…` keywords (`de@collation=phonebook`) as the BCP 47 tag
+ * ICU's `Locale::toLanguageTag` makes of it; a tag with no `@` is returned as it is.
+ */
+private legacy_to_bcp47(id: string) -> string
+    val at = id.index_of("@") match
+        Some(k) -> k
+        None -> return id
+    var tag = id[0..<at] + "-u"
+    for kv in id[at + 1..].split(";")
+        val pair = kv.split("=")
+        val key = to_lower(pair[0].trim())
+        val value = to_lower(pair[1].trim())
+        val k = if key == "collation" then "co" elif key == "colstrength" then "ks" elif key == "colalternate" then "ka"
+            elif key == "colbackwards" then "kb" elif key == "colcaselevel" then "kc" elif key == "colcasefirst" then "kf"
+            elif key == "colnumeric" then "kn" elif key == "colreorder" then "kr" else key
+        val v = if value == "phonebook" then "phonebk" elif value == "traditional" then "trad" elif value == "dictionary" then "dict"
+            elif value == "primary" then "level1" elif value == "secondary" then "level2" elif value == "tertiary" then "level3"
+            elif value == "quaternary" then "level4" elif value == "identical" then "identic" elif value == "non-ignorable" then "noignore"
+            elif value == "yes" then "true" elif value == "no" then "false" else value
+        tag = tag + "-" + k + "-" + v
+    tag
 
 /** The counts of one run: passed, failed, and the skipped lines by reason. */
 private struct IcuCounts
@@ -119,7 +139,7 @@ private run_icu(text: string) -> IcuCounts
                 rules = rules + lines[i] + "\n"
                 i += 1
             skip = 0
-            tailor_with_imports(rules, Cldr, (lang, kind) -> no_rules(lang, kind)) match
+            tailor_with_imports(rules, Cldr, (lang, kind) -> import_resolver(lang, kind)) match
                 Ok(c) -> coll = c
                 Err(e) ->
                     skip = if e.reason == ImportUnresolved then 3 else 5
@@ -128,7 +148,12 @@ private run_icu(text: string) -> IcuCounts
             coll = tailor("", Cldr).unwrap()
             skip = 0
         elif t.starts_with("@ locale")
-            skip = 1
+            skip = 0
+            collator(legacy_to_bcp47(t["@ locale".len..].trim())) match
+                Ok(c) -> coll = c
+                Err(e) ->
+                    skip = 1
+                    println("locale refused:", name, t, "offset", e.offset)
         elif t.starts_with("%")
             if skip == 0
                 val kv = t[2..].split("=")
@@ -202,8 +227,8 @@ icu_collationtest_rules_blocks()
     val c = run_icu(text)
     println("collationtest.txt: passed", c.passed, "failed", c.failed, "refused", c.refused, "locale", c.locale,
         "import", c.import_data)
-    assert_eq(c.passed, 898)
-    assert_eq(c.refused, 0)
-    assert_eq(c.locale, 343)
-    assert_eq(c.import_data, 14)
     assert_eq(c.failed, 0)
+    assert_eq(c.refused, 0)
+    assert_eq(c.locale, 0)
+    assert_eq(c.import_data, 0)
+    assert_eq(c.passed, 898 + 343 + 14)

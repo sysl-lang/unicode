@@ -1,0 +1,342 @@
+// `collation locales <cldr common dir> <out.sysl> <cldr version>`: writes the per-locale collation tailorings of a
+// CLDR release, read from `<cldr common dir>/collation/*.xml`, with the locale data the lookup needs
+// from `supplemental/supplementalData.xml` (the parent locales), `supplemental/likelySubtags.xml` and
+// `supplemental/supplementalMetadata.xml` (language aliases).
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.fmt.hex
+import sysl.fs.{entries, read_text, write_text}
+import sysl.text.{StrBuilder, char_from_u32, str_builder}
+
+/** One collation type of one locale as read from its XML file. */
+struct LocaleColl
+    locale: usize
+    kind: string
+    rules: string
+
+/** Everything one run writes. */
+struct LocaleData
+    ids: Buf[string]
+    defaults: Buf[string]
+    colls: Buf[LocaleColl]
+    likely_key: Buf[string]
+    likely_script: Buf[string]
+    parent_key: Buf[string]
+    parent_value: Buf[string]
+    alias_key: Buf[string]
+    alias_value: Buf[string]
+
+/** `text` with its XML comments removed; CDATA sections are kept as they are. */
+private strip_xml_comments(text: string) -> string
+    var sb = str_builder()
+    var i = 0usize
+
+    while i < text.len
+        if text[i..].starts_with("<![CDATA[")
+            val end = text.index_of_from("]]>", i).unwrap() + 3
+            sb.push(text[i..<end])
+            i = end
+        elif text[i..].starts_with("<!--")
+            i = text.index_of_from("-->", i).unwrap() + 3
+        else
+            val next_lt = text.index_of_byte_from(u8('<'), i + 1) match
+                Some(k) -> k
+                None -> text.len
+            sb.push(text[i..<next_lt])
+            i = next_lt
+
+    sb.finish()
+
+/** The value of attribute `name` in the tag text `tag`, or "". */
+private attribute(tag: string, name: string) -> string
+    for quote in ["\"", "'"]
+        tag.index_of(" " + name + "=" + quote) match
+            Some(k) ->
+                val from = k + name.len + 3
+                val end = tag.index_of_from(quote, from).unwrap()
+                return tag[from..<end]
+            None -> ()
+    ""
+
+/** The `type` attribute of the first `<elem …>` tag in `text`, or "". */
+private identity_part(text: string, elem: string) -> string = text.index_of("<" + elem + " ") match
+    Some(k) -> attribute(text[k..<text.index_of_from(">", k).unwrap()], "type")
+    None -> ""
+
+/** A rule string with each line trimmed and blank lines dropped. */
+private tidy_rules(raw: string) -> string
+    var sb = str_builder()
+    for line in raw.lines()
+        val t = line.trim()
+        if t.len == 0 then continue
+        if sb.len > 0 then sb.push("\n")
+        sb.push(t)
+    sb.finish()
+
+private fail(msg: string) -> usize
+    eprints(s"collation: $msg\n")
+    exit(1)
+    0
+
+private hex_digit(c: u32) -> int =
+    if c >= 0x30 && c <= 0x39 then int(c - 0x30)
+    elif c >= 0x41 && c <= 0x46 then int(c - 0x41 + 10)
+    elif c >= 0x61 && c <= 0x66 then int(c - 0x61 + 10)
+    else -1
+
+/** The rules with each `\uXXXX` and `\UXXXXXXXX` inside a quoted literal replaced by its character.
+ * ICU's data build unescapes a rule string before its rule parser reads it, so `' '` is a
+ * quoted space and zh's `'﷐A'` an index character; the rule parser itself reads a backslash in
+ * quotes literally. Escapes outside quotes are left for the rule parser, which reads them the same.
+ */
+private unescape_quoted(rules: string) -> string
+    val cps = buf[u32]()
+    for ch in rules.chars do cps.push(u32(ch))
+    var sb = str_builder()
+    var quoted = false
+    var i = 0usize
+
+    while i < cps.len()
+        val c = cps[i]
+        if !quoted && c == 0x23
+            while i < cps.len() && cps[i] != 0x0A
+                sb.push_char(char_from_u32(cps[i]).unwrap())
+                i += 1
+            continue
+        if !quoted && c == 0x5C && i + 1 < cps.len()
+            sb.push_char('\\')
+            sb.push_char(char_from_u32(cps[i + 1]).unwrap())
+            i += 2
+            continue
+        if c == 0x27
+            if i + 1 < cps.len() && cps[i + 1] == 0x27
+                sb.push("''")
+                i += 2
+                continue
+            quoted = !quoted
+        elif quoted && c == 0x5C && i + 1 < cps.len() && (cps[i + 1] == 0x75 || cps[i + 1] == 0x55)
+            val n = if cps[i + 1] == 0x75 then 4usize else 8usize
+            var v = 0u32
+            var ok = i + 2 + n <= cps.len()
+            if ok
+                for k in 0..<n
+                    val d = hex_digit(cps[i + 2 + k])
+                    if d < 0 then ok = false else v = v * 16 + u32(d)
+            if ok
+                if v == 0x27 then sb.push("''") else sb.push_char(char_from_u32(v).unwrap())
+                i += 2 + n
+                continue
+        sb.push_char(char_from_u32(c).unwrap())
+        i += 1
+
+    sb.finish()
+
+/** Reads one collation XML file into `d`. */
+private read_locale_file(d: LocaleData, whole: string)
+    val text = strip_xml_comments(whole)
+    var id = identity_part(text, "language")
+    for part in ["script", "territory", "variant"]
+        val v = identity_part(text, part)
+        if v.len > 0 then id = id + "_" + v
+
+    val index = d.ids.len()
+    d.ids.push(id)
+
+    var default_kind = ""
+    text.index_of("<defaultCollation>") match
+        Some(k) ->
+            val from = k + "<defaultCollation>".len
+            default_kind = text[from..<text.index_of_from("<", from).unwrap()].trim()
+        None -> ()
+    d.defaults.push(default_kind)
+
+    var at = 0usize
+    loop
+        val k = text.index_of_from("<collation ", at) match
+            Some(k) -> k
+            None -> break
+        val tag_end = text.index_of_from(">", k).unwrap()
+        val tag = text[k..<tag_end]
+        // `</collation  >` occurs: the end tag may have spaces before its `>`.
+        val close = text.index_of_from("</collation", tag_end) match
+            Some(c) -> c
+            None -> fail(s"$id: no </collation> after ${tag}")
+        val body = text[tag_end..<close]
+        at = close
+        val draft = attribute(tag, "draft")
+        // ICU's data takes approved and contributed data, as CLDR's `draft` levels rank them.
+        if attribute(tag, "alt").len > 0 || draft == "unconfirmed" || draft == "provisional" then continue
+
+        var rules = ""
+        body.index_of("<![CDATA[") match
+            Some(c) ->
+                val from = c + "<![CDATA[".len
+                rules = unescape_quoted(tidy_rules(body[from..<body.index_of_from("]]>", from).unwrap()]))
+            None -> ()
+        d.colls.push(LocaleColl(index, attribute(tag, "type"), rules))
+
+/** Every `<tag …>` element's text in `text`. */
+private tags_of(text: string, tag: string) -> Buf[string]
+    val out = buf[string]()
+    var at = 0usize
+    loop
+        val k = text.index_of_from("<" + tag + " ", at) match
+            Some(k) -> k
+            None -> break
+        val end = text.index_of_from(">", k).unwrap()
+        out.push(text[k..<end])
+        at = end
+    out
+
+private language_of(id: string) -> string = id.index_of("_") match
+    Some(k) -> id[0..<k]
+    None -> id
+
+private is_script(s: string) -> bool = s.len == 4 && s[0] >= u8('A') && s[0] <= u8('Z')
+
+/** The script subtag of a `lang_Script_REGION` id, or "". */
+private script_of(id: string) -> string
+    val parts = id.split("_")
+    if parts.len > 1 && is_script(parts[1]) then parts[1] else ""
+
+private push_unique(xs: Buf[string], x: string)
+    for y in xs
+        if y == x then return
+    xs.push(x)
+
+read_locales(dir: string) -> LocaleData
+    val d = LocaleData(buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf())
+    val names = entries(dir + "/collation").unwrap()
+    val files = buf[string]()
+    for n in names
+        if n.ends_with(".xml") then files.push(n)
+    files.sort_stable()
+
+    for n in files do read_locale_file(d, read_text(dir + "/collation/" + n).unwrap())
+
+    // Parent locales: the collations component's, and the main list's explicit ones. The main
+    // list's `localeRules="nonlikelyScript"` entry is left out: UTS #35 says that rule is not used
+    // for components whose text is not mixed, collations among them.
+    val supplemental = strip_xml_comments(read_text(dir + "/supplemental/supplementalData.xml").unwrap())
+    val wanted = buf[string]()
+    for id in d.ids do push_unique(wanted, language_of(id))
+
+    for tag in tags_of(supplemental, "parentLocale")
+        if attribute(tag, "localeRules").len > 0 then continue
+        val parent = attribute(tag, "parent")
+        for child in attribute(tag, "locales").fields()
+            d.parent_key.push(child)
+            d.parent_value.push(parent)
+            push_unique(wanted, language_of(child))
+
+    // Likely scripts: each language's own, and the regions that change it for a language with a
+    // script-variant tailoring or parent, the only lookups a script changes.
+    val likely = strip_xml_comments(read_text(dir + "/supplemental/likelySubtags.xml").unwrap())
+    val split_langs = buf[string]()
+    for id in d.ids
+        if script_of(id).len > 0 then push_unique(split_langs, language_of(id))
+    for k in d.parent_key
+        if script_of(k).len > 0 then push_unique(split_langs, language_of(k))
+
+    val lang_script = map[string, string]()
+    val tags = tags_of(likely, "likelySubtag")
+    for tag in tags
+        val from = attribute(tag, "from")
+        if from.index_of("_").is_none() then lang_script.put(from,script_of(attribute(tag, "to")))
+
+    for lang in wanted
+        lang_script.get(lang) match
+            Some(s) ->
+                d.likely_key.push(lang)
+                d.likely_script.push(s)
+            None -> ()
+
+    for tag in tags
+        val from = attribute(tag, "from")
+        val parts = from.split("_")
+        if parts.len != 2 || is_script(parts[1]) then continue
+        var split = false
+        for l in split_langs
+            if l == parts[0] then split = true
+        if !split then continue
+        val s = script_of(attribute(tag, "to"))
+        if lang_script.get(parts[0]) != Some(s)
+            d.likely_key.push(from)
+            d.likely_script.push(s)
+
+    val meta = strip_xml_comments(read_text(dir + "/supplemental/supplementalMetadata.xml").unwrap())
+    for tag in tags_of(meta, "languageAlias")
+        val replacement = attribute(tag, "replacement")
+        if replacement.len == 0 || replacement.index_of(" ").is_some() then continue
+        d.alias_key.push(attribute(tag, "type"))
+        d.alias_value.push(replacement)
+
+    d
+
+/** `s` as a sysl string literal. */
+private quoted(s: string) -> string
+    var sb = str_builder()
+    sb.push("\"")
+    for ch in s.chars
+        val c = u32(ch)
+        if ch == '"' then sb.push("\\\"")
+        elif ch == '\\' then sb.push("\\\\")
+        elif ch == '\n' then sb.push("\\n")
+        elif ch == '\t' then sb.push("\\t")
+        elif c < 0x20 || c == 0x7F then sb.push(s"\\u{${hex(c)}}")
+        else sb.push_char(ch)
+    sb.push("\"")
+    sb.finish()
+
+private emit_string_list(sb: *StrBuilder, name: string, xs: Buf[string], doc: string)
+    sb.push(s"/** $doc */\n")
+    sb.push(s"private[collation] val $name = [")
+    for k in 0..<xs.len()
+        if k > 0 then sb.push(",\n    ")
+        sb.push(quoted(xs[k]))
+    sb.push("]\n\n")
+
+render_locales(d: LocaleData, version: string) -> string
+    var sb = str_builder()
+    sb.push("// GENERATED by `sysl run tools/collation -- locales <cldr common dir> sh/sysl/unicode/collation/locales/locales.sysl`\n")
+    sb.push(s"// from CLDR $version's `common/collation/*.xml` and `common/supplemental/`; never edit by hand.\n")
+    sb.push("// Copyright © 1991-2026 Unicode, Inc.; used under the Unicode License v3 (LICENSE-UNICODE).\n\n")
+    sb.push("module sh.sysl.unicode.collation.locales\n\n")
+    sb.push(s"/** The CLDR release the tailorings come from. */\nval cldr_collation_version = \"$version\"\n\n")
+
+    emit_string_list(&sb,"lcol_locale", d.ids, "Each CLDR collation locale, `lang[_Script][_REGION][_VARIANT]`, in file order; `root` among them.")
+    emit_string_list(&sb,"lcol_default", d.defaults, "Each locale's `defaultCollation`, or \"\" when it names none.")
+
+    val locs = buf[string]()
+    val kinds = buf[string]()
+    val rules = buf[string]()
+    for c in d.colls
+        locs.push(c.locale.to_string())
+        kinds.push(c.kind)
+        rules.push(c.rules)
+
+    sb.push("/** The locale (an index into `lcol_locale`) of each collation type. */\n")
+    sb.push("private[collation] val lcol_coll_locale: []const u16 = [")
+    for k in 0..<locs.len()
+        if k > 0
+            sb.push(",")
+            if k % 20 == 0 then sb.push("\n    ") else sb.push(" ")
+        sb.push(locs[k])
+    sb.push("]\n\n")
+
+    emit_string_list(&sb,"lcol_coll_type", kinds, "Each collation type's CLDR name (`standard`, `phonebook`, `private-pinyin`, …).")
+    emit_string_list(&sb,"lcol_coll_rules", rules, "Each collation type's LDML rules, each line trimmed.")
+    emit_string_list(&sb,"lcol_likely_key", d.likely_key, "The `lang` and `lang_REGION` keys of the likely-script table.")
+    emit_string_list(&sb,"lcol_likely_script", d.likely_script, "The likely script of each key.")
+    emit_string_list(&sb,"lcol_parent_key", d.parent_key, "Locales whose collation parent is not their truncation.")
+    emit_string_list(&sb,"lcol_parent_value", d.parent_value, "The collation parent of each.")
+    emit_string_list(&sb,"lcol_alias_key", d.alias_key, "Deprecated and legacy language subtags and tags (`iw`, `i_klingon`), lower case, `_`-separated.")
+    emit_string_list(&sb,"lcol_alias_value", d.alias_value, "The replacement of each.")
+    sb.finish()
+
+run_locales(dir: string, out: string, version: string)
+    val d = read_locales(dir)
+    val text = render_locales(d, version)
+    write_text(out, text).unwrap()
+    println(s"collation: CLDR $version, ${d.ids.len()} locales, ${d.colls.len()} collation types, ${text.len} bytes written to $out")

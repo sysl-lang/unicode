@@ -55,6 +55,11 @@ struct Reordering
     /** Whether any primary moves. */
     is_reordered(self) -> bool = self.starts.len() > 0
 
+    /** Whether this is `default`: on a `Collation`, the reordering its rules or locale chose;
+     * in options of their own, the root order.
+     */
+    is_default(self) -> bool = self.list.len() == 1 && ascii_ieq(self.list[0], "default")
+
     /** The new root primary of a 16-bit root primary `p`. */
     private[collation] remap(self, p: u32) -> u32
         val n = self.starts.len()
@@ -85,16 +90,18 @@ private const CodeUnknown: i64 = -4
  * `[reorder …]` name them: `space`, `punct`, `symbol`, `currency`, `digit` (any case), a value of
  * the Script property (`Grek`, `Greek`; matched loosely, ignoring case, spaces, `-` and `_`),
  * `others` or `Zzzz` (every group not named, placed where it stands), and `default`, which
- * may only stand alone. A script with no group of its own in the root (`Zyyy`, `Zinh`, `Brai`) is
- * accepted and moves nothing, as ICU does. An empty list, `default` alone and `others` alone keep
- * the root order.
+ * may only stand alone and restores a `Collation`'s own reordering, the one its rules or locale
+ * chose (`is_default`). A script with no group of its own in the root (`Zyyy`, `Zinh`, `Brai`) is
+ * accepted and moves nothing, as ICU does. An empty list and `others` alone keep the root order,
+ * as `default` does in options of their own. The rules' `[reorder]` refuses `default`, as ICU's
+ * rule parser does.
  */
 reordering(codes: []const string) -> Result[Reordering, ReorderError]
     val t = root_tables(Cldr)
     val list = buf[string]()
     for c in codes do list.push(c)
 
-    val ranges = range_starts(t)
+    var ranges = range_starts(t)
     val looked = buf[i64]()
 
     for i in 0..<codes.len
@@ -137,6 +144,12 @@ reordering(codes: []const string) -> Result[Reordering, ReorderError]
 
     for i in (others + 1)..<codes.len
         if looked[i] >= 0 then order.push(usize(looked[i]))
+
+    // The root's free gap just below a group's first primary belongs to that group: on the CLDR
+    // root, tailored primaries after `[last regular]` (zh's Han) are placed there and move with Han.
+    val gap = root_gap(t)
+    for r in 1..<ranges.len()
+        if gap.0 < gap.1 && ranges[r] == gap.1 then ranges[r] = gap.0
 
     // Each range's new start: the ranges in their new order, tiling the span from the first.
     val target = buf_filled(ranges.len(), 0u32)

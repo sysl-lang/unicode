@@ -364,8 +364,7 @@ the_rules_reorder_setting_and_the_option_on_a_built_collation()
 an_empty_reorder_setting_or_a_later_one_resets()
     assert(!tailor("[reorder]", Cldr).unwrap().options.reorder.is_reordered())
     assert(!tailor("[reorder Grek][reorder others]", Cldr).unwrap().options.reorder.is_reordered())
-    assert(!tailor("[reorder Grek][reorder default]", Cldr).unwrap().options.reorder.is_reordered())
-    val r = tailor_with_imports("[import el][reorder Zzzz]", Cldr, (lang, kind) -> Some("[reorder Grek]&\u{3B1} < x"))
+    val r =tailor_with_imports("[import el][reorder Zzzz]", Cldr, (lang, kind) -> Some("[reorder Grek]&\u{3B1} < x"))
     val c = r.unwrap()
     assert(c.compare(la, gr) == -1)
     assert(c.compare("\u{3B1}", "x") == -1)
@@ -486,9 +485,12 @@ a_reordering_is_a_bijection_that_keeps_each_group_in_order()
             assert(!seen[usize(q)])
             seen[usize(q)] = true
             if p < 0x0201 || p >= TrailingPrimary then assert_eq(q, p)
-        // Within each group the order is kept.
+        // Within each group the order is kept; the root's free gap below Han's boundary belongs
+        // to Han.
+        val gap = root_gap(t)
         for k in 0..<t.group_start.len
-            val lo = t.group_start[k]
-            val hi = if k + 1 < t.group_start.len then t.group_start[k + 1] else TrailingPrimary
+            val lo = if t.group_start[k] == gap.1 then gap.0 else t.group_start[k]
+            var hi = if k + 1 < t.group_start.len then t.group_start[k + 1] else TrailingPrimary
+            if hi == gap.1 then hi = gap.0
             for p in lo..<hi
                 if p > lo then assert_eq(r.remap(p), r.remap(p - 1) + 1)

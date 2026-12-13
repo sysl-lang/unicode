@@ -11,8 +11,10 @@ Unicode algorithms and data for sysl, written in pure sysl. There is no C.
   numeric ordering and script reordering, conformant with every line of `CollationTest_NON_IGNORABLE.txt` and
   `CollationTest_SHIFTED.txt` over the DUCET and of CLDR's `CollationTest_CLDR_NON_IGNORABLE.txt`
   and `CollationTest_CLDR_SHIFTED.txt` over the CLDR root (see Tests for what is checked), and
-  LDML tailoring rules passing every rules block of ICU's `collationtest.txt` that needs no
-  locale data or `[import]`. Both roots' tables and their lookups are public too.
+  LDML tailoring rules, and **per-locale collation over all of CLDR 49's tailorings** —
+  `collator("de-u-co-phonebk")`, BCP 47 tags with locale fallback and every `-u-` collation keyword —
+  passing every line of ICU's `collationtest.txt`, its locale and `[import]` blocks among them. Both
+  roots' tables and their lookups are public too.
 
 *An independent sysl package for the Unicode Standard. It is not affiliated with or endorsed by
 Unicode, Inc.*
@@ -31,9 +33,10 @@ dependencies {
 | UCA / DUCET (`allkeys.txt`) | 18.0.0 (UTS #10 revision 55) |
 | CLDR root collation (ICU's `FractionalUCA.txt`) | CLDR 49, UCA 18.0.0 |
 | CLDR root in UCA form (`allkeys_CLDR.txt`, read only by the conformance tests) | CLDR 49, UCA 18.0.0 |
+| Per-locale tailorings (`common/collation/*.xml`, parent locales, likely subtags, aliases) | CLDR 49 |
 
-`unicode_version`, `ducet_version` and `cldr_root_version` answer the versions the tables were
-generated from.
+`unicode_version`, `ducet_version`, `cldr_root_version` and `cldr_collation_version` (in
+`sh.sysl.unicode.collation.locales`) answer the versions the tables were generated from.
 
 ## Use
 
@@ -56,6 +59,16 @@ compare("cote", "c\u{F4}te", opts)          // -1
 opts.alternate = Alternate.Shifted
 compare("ab", "a-b", opts)                  // 0: punctuation is ignored below strength 4
 compare_keys(sort_key("a", opts).view(), sort_key("B", opts).view())  // -1
+```
+
+```sysl
+import sh.sysl.unicode.collation.collator
+
+val de = collator("de-u-co-phonebk").unwrap()   // build once, reuse: the rules compile at the call
+de.compare("\u{E4}z", "af")                       // -1: ä sorts as ae
+collator("sv").unwrap().compare("\u{E4}", "z")    // 1: ä is a letter after z
+collator("zh-TW").unwrap()                        // Chinese by stroke count, from zh_Hant's default
+collator("en-u-kn-ks-level1").unwrap().compare("a10", "A9")   // 1: numeric, case ignored
 ```
 
 ## API
@@ -126,12 +139,87 @@ characters, ranges and nested sets; property sets are refused with `BadSet`.
 `TailoringReason`: `ExpectedReset`, `MissingRelation`, `MissingString`, `UnterminatedQuote`,
 `BadEscape`, `BadCharacter`, `BadStarred`, `BadPosition`, `BadSetting`, `BadSettingValue`,
 `BeforeMismatch`, `BeforeIgnorable`, `PrimaryAfterIgnorable`, `QuaternaryAfterIgnorable`,
-`BadPrefix`, `GapOverflow`, `BadSet`, `ImportUnresolved`, `ImportTooDeep`, `UnknownReorderCode`,
-`DuplicateReorderCode`, `ReorderDefaultNotAlone`, `UnassignedReset`.
+`BadPrefix`, `GapOverflow`, `BadSet`, `ImportUnresolved`, `ImportTooDeep`, `UnknownReorderCode`
+(`default` among the codes too: ICU's rule parser has no such code), `DuplicateReorderCode`,
+`UnassignedReset`.
 
 Tailored weights are sub-weights: each level's weight is the root weight shifted left 16 bits, and a
 tailoring gives the nodes it places after a root weight that weight plus 1, 2, 3 …, so up to 65,535
-tailored weights fit after any one root weight (`GapOverflow` beyond). A tailored string's mapping is
+tailored weights fit after any one root weight (`GapOverflow` beyond). The exception is the root's
+free gap — on the CLDR root the root weights `0xC13C`..`0xFB3E`, between the last regular primary and
+Han's boundary: primaries tailored after the last regular one (`&[last regular]`, as zh's pinyin,
+stroke and zhuyin orders place tens of thousands of Han characters) take their root part in the
+gap, carrying from one free root weight to the next. The gap belongs to the Han reorder group, as
+ICU's tailorings after `[last regular]` do, so `[reorder Hani]` moves them with Han.
+
+Per-locale collation (UTS #35 Part 5, CLDR's tailorings), in the same module:
+
+| | |
+|---|---|
+| `collator(tag) -> Result[Collation, LocaleError]` | the collation of a BCP 47 locale tag, with its `-u-` collation keywords applied |
+| `collator_source(tag) -> Result[string, LocaleError]` | which CLDR collation `collator(tag)` uses, as `locale/type` (`de/phonebook`, `zh/stroke`, `root/standard`) |
+| `LocaleError{reason, offset}` | `reason` is `LocaleReason.{Malformed, BadKeywordValue, BadRules}`; `offset` is the byte offset of the subtag at fault (`BadRules` cannot happen with the shipped data: every tailoring builds, which a test checks) |
+| `cldr_collation_version` (`sh.sysl.unicode.collation.locales`) | `"49"` |
+
+**The tag** is BCP 47 (RFC 5646 with RFC 6067's `-u-`), case-insensitive, with `_` accepted as a
+separator. It is canonicalized as CLDR does: an extlang replaces its language (`zh-yue` → `yue`),
+deprecated and overlong language subtags and grandfathered tags take their CLDR aliases (`iw` → `he`,
+`deu` → `de`, `no-bok` → `nb`, `sh` → `sr-Latn`), and a grandfathered tag with no alias, an unknown
+language, `und`, `root` and a private-use tag (`x-…`) fall back to root. Extensions other than `-u-`
+and private-use subtags are read and ignored. Malformed (`LocaleReason.Malformed`): an empty subtag,
+a subtag of the wrong length or characters for its place, a variant or singleton repeated, a
+singleton with no subtags, more than three extlangs.
+
+**The lookup**, as ICU's resource fallback finds a collation: a missing script is added when the
+language's likely script for the region differs from its own (`zh-TW` → `zh_Hant_TW`, `sr-ME` →
+`sr_Latn_ME`) and a script that is the language's own is dropped (`de-Latn-AT` → `de_AT`). The chain
+then truncates from the end — `zh_Hant_TW`, `zh_Hant`, `zh`, root — except where CLDR's parent
+locales name another parent: the collation component's (`yue` → `zh_Hant`, `yue_Hans` → `zh_Hans`)
+and the main list's explicit ones (`nb` and `nn` → `no`, `es_AR` → `es_419`). The main list's
+`localeRules="nonlikelyScript"` entry (which makes `zh_Hant` a child of root) is not applied: UTS
+#35 says that rule is not used for collations, whose `zh_Hant` inherits zh's types. The type is the
+`-u-co-` one (BCP 47 names: `phonebk`, `trad`, `dict`; any other the CLDR type of that name) if a
+locale of the chain has it; a `search…` type falls back to `search`; then the chain's
+`defaultCollation` (zh's `pinyin`, zh_Hant's `stroke`), then `standard`. A `private-…` type
+(`private-pinyin`, `private-kana`) is only for `[import]` and selects the default. An unknown but
+well-formed type falls back the same way rather than failing, as ICU's does. Types are inherited
+along the chain: `de-AT-u-co-search` is German's search collation. `[import lang-u-co-type]` in
+the rules is resolved the same way (with no `co`, `standard`), so `tailor_with_imports` callers can
+reach the CLDR data through `collator`'s resolver.
+
+**The keywords**, applied over the tailoring's own settings, values case-insensitive:
+
+| key | values | sets |
+|---|---|---|
+| `co` | a collation type | the type, above |
+| `ks` | `level1` `level2` `level3` `level4` `identic` | `strength` |
+| `ka` | `noignore` `shifted` | `alternate` |
+| `kb` | `true` `false` | `backwards_secondary` |
+| `kc` | `true` `false` | `case_level` |
+| `kf` | `upper` `lower` `false` | `case_first` |
+| `kn` | `true` `false` | `numeric` |
+| `kk` | `true` `false` | nothing: input is always normalized |
+| `kr` | reorder codes, as `reordering` takes them | `reorder`; `default` restores the locale's own (el's Greek first) |
+| `kv` | `space` `punct` `symbol` `currency` | `max_variable` |
+
+A key with no value means `true` (UTS #35); for `ks`, `ka`, `kf`, `kr` and `kv` that is
+`BadKeywordValue`, as is any value the key does not take. Only a key's first occurrence counts;
+other `-u-` keys (`ca`, `nu`, …) are ignored.
+
+**Storage: the rules, compiled at the call.** The generated module
+`sh.sysl.unicode.collation.locales` holds CLDR's 151 collation types of 135 locales as their rule
+strings (962 KB of rule text, a 1.0 MB source file), which `collator` compiles each time it is
+called — the way ICU's run-time builder takes rules, where ICU's own data build compiles them ahead
+into binary tables. Measured over every type on the development Mac (the `every_cldr_collation_type_builds`
+test prints it): all 151 compile in about 0.55 s together; the slowest, zh's stroke order with its
+tens of thousands of Han characters and its imported pinyin rules, takes about 80 ms, and most locales well under
+5 ms. The same mappings stored compiled would take about 4.6 MB as packed binary tables (each
+tailored entry's code points at 4 bytes, elements at 8, an 8-byte header) — before their spelling
+as sysl array literals, about three times that in source — against the 1 MB of rules. A program
+pays the compile only for the locales it uses, and pays it once if it keeps the `Collation`; the
+package's size and build time stay those of the rule text. The choice binds nothing: a `Collation`
+compiled from rules and one from stored tables would be the same value, so a cache or compiled
+tables can be added later without changing keys or the API. A tailored string's mapping is
 keyed by its NFD, so canonically equivalent strings are tailored together.
 
 Input is normalized to NFD first, so canonically equivalent strings always compare equal.
@@ -157,10 +245,15 @@ Each element has a case — lower (or uncased), mixed, or upper. A root element'
 on the CLDR root the case bits FractionalUCA gives it (the root has no mixed case), on the DUCET
 set for an element with a primary whose tertiary weight is an upper-case one; a tailored element takes the cases of its string's root letters, as ICU's
 `setCaseBits` gives them (one tailored primary standing for "uV" is mixed), and a tailored tertiary
-ignorable is upper. `case_level` writes one unit per primary element, 1, 2, 3 for lower, mixed, upper
-(reversed by `case_first = Upper`); `case_first` places a case rank above each tertiary weight
-(`rank << 6 | tertiary`): lower first ranks lower, mixed, upper as 1, 2, 3; upper first ranks a
-primary element's upper, mixed, lower as 0, 1, 3 and leaves ignorables at 1–3. `numeric` replaces each run of decimal digits — General Category Nd in any script, as
+ignorable is upper. `case_level` writes one unit, 1, 2, 3 for lower, mixed, upper (reversed by
+`case_first = Upper`), for each element ICU's sort key gives a case weight: at strength 1 each
+primary element, above it each element with a secondary weight (a combining mark's lower case
+included); tertiary ignorables have none, and a Han character's implicit pair, one element in ICU's
+32-bit primaries, has one. `case_first` places a case rank above each tertiary weight
+(`rank << 6 | tertiary`) as ICU's CollationCompare turns its case bits into the tertiary weight's
+high bits: lower first ranks lower, mixed, upper as 1, 2, 3; upper first ranks an element with a
+secondary weight's upper, mixed, lower as 1, 2, 3 (`t ^ 0xC000`) and a tertiary ignorable's lower,
+mixed, upper as 1, 2, 3 (`t + 0x4000`), so the upper-case tertiary ignorables keep the top rank. `numeric` replaces each run of decimal digits — General Category Nd in any script, as
 CLDR defines it; superscripts and circled digits are not digits — with an element carrying the
 primary of zero, one whose primary is the count of significant digits, and each significant digit as
 the primary of the ASCII digit of its value, all with the common secondary and tertiary weights:
@@ -192,10 +285,12 @@ Hiragana, Katakana and `Hrkt`; Han, `Hans` and `Hant`; Meroitic Cursive and Mero
 A script with no group of its own (`Zyyy`, `Zinh`, `Brai`) is accepted and moves nothing.
 Ignorables, U+FFFE, the trailing primaries (U+FFFD, U+FFFF) and the second element of an implicit
 pair never move. Which elements are variable is decided on the root order; the quaternary of a
-shifted element is its moved primary. An empty list, `default` alone and `others` alone keep the
-root order (`default` always means the root order here); naming a group twice (`Hira Kana`,
-`others` twice) is `DuplicateCode`, `default` with other codes `DefaultNotAlone`, anything else
-`UnknownCode`. The DUCET has no reorder groups, and a reordering has no effect over it.
+shifted element is its moved primary. An empty list and `others` alone keep the root order.
+`default` alone (`Reordering.is_default()`) restores a `Collation`'s own reordering — the one its
+rules, its imports or its locale chose (`el-u-kr-default` keeps Greek first) — and in options of
+their own means the root order; the rules' `[reorder]` refuses it, as ICU's rule parser does.
+Naming a group twice (`Hira Kana`, `others` twice) is `DuplicateCode`, `default` with other codes
+`DefaultNotAlone`, anything else `UnknownCode`. The DUCET has no reorder groups, and a reordering has no effect over it.
 
 **Stability.** A key depends on the options and on the pinned versions above, nothing else. Keys
 are stable across releases of this package for as long as `ducet_version` is unchanged; a release that
@@ -237,11 +332,6 @@ Each table is generated: none of it is typed by hand. The CLDR root's printed ke
 `allkeys_CLDR.txt` and its conformance files are in UCA form, and a test-only module generated from
 `allkeys_CLDR.txt` checks them (see Tests).
 
-## Planned
-
-- **Per-locale tailorings** from CLDR, and a `collator(locale)` entry point reading BCP 47 `-u-`
-  keywords (`co`, `ks`, `ka`, `kb`, `kc`, `kf`, `kn`, `kr`, `kv`).
-
 ## Regenerating the tables for a new Unicode version
 
 The modules `sh.sysl.unicode.normalization.data` and `sh.sysl.unicode.collation.data` are generated;
@@ -268,6 +358,23 @@ cp <allkeys_CLDR.txt> tests/data/cldr/allkeys_CLDR.txt
 sysl run tools/collation -- tests/data/cldr/allkeys_CLDR.txt <ucd dir> sh/sysl/unicode/collation/cldrkeys/cldrkeys.sysl cldrkeys tests/data/collation/allkeys.txt
 ```
 
+The per-locale tailorings come from a CLDR release's `common/` directory (`common/collation/*.xml`
+and `common/supplemental/{supplementalData,likelySubtags,supplementalMetadata}.xml`, from
+`https://github.com/unicode-org/cldr/tree/release-<n>/common`), read at generation time only:
+
+```
+sysl run tools/collation -- locales <cldr common dir> sh/sysl/unicode/collation/locales/locales.sysl <n>
+```
+
+The generator keeps each collation type that is neither an `alt` variant (`alt="short"`,
+`alt="proposed"`) nor of draft level `unconfirmed` or `provisional`, as ICU's data takes approved
+and contributed data; trims each rule line; and writes each `\uXXXX` and `\UXXXXXXXX` inside a
+quoted literal as its character, as ICU's data build unescapes a rule string before its parser reads
+it (`' '` in en_US_POSIX, zh's index characters `'﷐A'`). Of the supplemental data it keeps
+the parent locales (without the `nonlikelyScript` rule), the likely scripts of the languages with
+tailorings (and the regions that change them for a language with a script-variant tailoring), and
+the language aliases with one replacement.
+
 Then replace the vendored test data (`tests/data/normalization/NormalizationTest.txt` from `ucd/`,
 `tests/data/collation/CollationTest_*.txt` from `uca/`, `tests/data/cldr/CollationTest_CLDR_*.txt`
 from CLDR's `common/uca/`, `tests/data/icu/collationtest.txt` from ICU), update the version
@@ -275,7 +382,7 @@ assertions and the entry counts in the tests, and run `sysl test .`.
 
 ## Tests
 
-`sysl test .` runs 191 tests. For normalization: every line of the vendored
+`sysl test .` runs 224 tests. For normalization: every line of the vendored
 `NormalizationTest.txt` (18.0.0) with all of its invariants and every unlisted code point, random text
 checked against a reference canonical ordering, the quick check against full normalization, Hangul,
 composition exclusions, the surrogate and table boundaries, and each malformed-UTF-8 case. For the
@@ -291,9 +398,22 @@ key, keys non-decreasing, `compare` agreeing. All 210,186 lines of each CLDR roo
 every adjacent pair, the printed key checked against a key from the test-only `allkeys_CLDR.txt`
 tables under the same options, and no adjacent pair whose printed keys differ but which the CLDR root
 weighs equal. The CLDR root's own keys are in its mapped weights, not the printed UCA form, so they
-are compared by order, not unit for unit. Then ICU's `collationtest.txt`: 898 checks pass, 0 fail,
-none refused, its script reordering blocks among them; the blocks skipped need locale data (343) or
-`[import]` (14). Script reordering by hand: each special code and script, combinations, `others`
+are compared by order, not unit for unit. Then ICU's `collationtest.txt`: all 1,255 checks pass,
+0 fail, none refused or skipped — its script reordering blocks, its 343 locale lines (de, de
+phonebook, de search, zh pinyin and stroke, lt, lv, et, sq, th, da, hi, ro, en, fr-CA phonebook,
+el with `-u-kr-`, the `-u-` keyword tags and the ICU `@collation=` forms) and its 14 `[import]`
+lines among them. CLDR ships no per-locale collation test data (its `common/uca/` files test the root
+only), so ICU's file is the locale conformance check. Every one of CLDR's 151 collation types
+builds. Per locale family by hand: de phonebook, sv and fi (å ä ö after z; v and w, traditional
+Finnish), es traditional (ch, ll; ñ), da, nb, nn and no (æ ø å, aa), ja (Latin, kana, kanji;
+kana at the quaternary level, small kana, the length mark), zh pinyin and stroke (and zh-TW), ko
+(hangul, hanja by reading, unihan), ar, he, th (prevowels, shifted punctuation), hi, lt (y between
+i and j). The lookup: types and their fallbacks, likely scripts, parent locales, aliases and
+grandfathered tags, case and `_`, unknown and private-use tags, extensions, every malformed form
+with its offset; each `-u-` keyword with its valid and invalid values, a key with no value, a
+repeated key, unknown keys; `default` in `kr` and on a built `Collation`; ICU's case level and
+case-first ranks; the root's free gap and Han tailored there moving with `[reorder Hani]`.
+Script reordering by hand: each special code and script, combinations, `others`
 first, in the middle and as `Zzzz`, the groups scripts share, single scripts in a shared lead byte,
 what never moves, every error with its index, reordering under `Shifted` and `max_variable`, the
 numeric digit count, the identical level, tailored weights, `[reorder]` in rules and on a built
@@ -313,7 +433,8 @@ sets, one of them the CLDR root at the identical level. The suite also passes un
 
 ## Licence
 
-The code is ISC — see [LICENSE](LICENSE). The Unicode data (the generated tables and the files in
-`tests/data/`, the CLDR 49 files among them) is Copyright © 1991-2026 Unicode, Inc., used under the
+The code is ISC — see [LICENSE](LICENSE). The Unicode data (the generated tables — the CLDR 49
+collation tailorings and locale data of `sh.sysl.unicode.collation.locales` among them — and the
+files in `tests/data/`, the CLDR 49 files among them) is Copyright © 1991-2026 Unicode, Inc., used under the
 Unicode License v3 — see
 [LICENSE-UNICODE](LICENSE-UNICODE); each `tests/data/` directory carries a copy.

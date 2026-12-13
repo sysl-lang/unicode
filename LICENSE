@@ -5,3 +5,11 @@ Copyright 2026 Edward A. Maxedon, Sr.
 Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies.
 
 THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+---
+
+The generated tables under sh/sysl/unicode/ and the files under tests/data/ are Unicode data, not
+covered by the licence above: Copyright © 1991-2026 Unicode, Inc., used under the Unicode License v3
+(see LICENSE-UNICODE). Among them, sh/sysl/unicode/collation/locales/locales.sysl is generated from
+the Unicode Common Locale Data Repository (CLDR) 49: common/collation/*.xml and
+common/supplemental/{supplementalData,likelySubtags,supplementalMetadata}.xml.

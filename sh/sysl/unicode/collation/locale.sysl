@@ -1,0 +1,349 @@
+module sh.sysl.unicode.collation
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{join, split, to_lower, to_upper}
+import sh.sysl.unicode.collation.locales.*
+
+// Per-locale collation (UTS #35 Part 5) over CLDR's tailorings, looked up as ICU looks them up.
+//
+// A BCP 47 tag is parsed and canonicalized: case, deprecated language subtags and grandfathered
+// tags through CLDR's aliases, an extlang in place of its language. A script that is the likely
+// script of the language is dropped and a missing one that differs is added, so `zh-TW` is looked up
+// as `zh_Hant_TW` and `de-Latn-AT` as `de_AT`. The fallback chain truncates from the end, except
+// where CLDR's parent locales say otherwise (`nb` → `no`, `yue` → `zh_Hant`), and ends at root.
+// The collation type is the `-u-co-` one if the chain has it, else the chain's `defaultCollation`,
+// else `standard`; types are inherited along the chain, so `de-AT-u-co-search` finds German's.
+// The type's rules are compiled at the call, their `[import]`s resolved the same way.
+
+/** Why a locale tag was refused. */
+enum LocaleReason
+    /** The tag is not well-formed BCP 47: a subtag of the wrong length or characters, out of
+     * order, a variant or extension singleton repeated, or an empty subtag.
+     */
+    Malformed
+    /** A `-u-` collation keyword with a value it does not take (`kn-maybe`, `ks-level9`). */
+    BadKeywordValue
+    /** The locale's rules were refused by the tailoring engine. */
+    BadRules
+
+/** A refused locale tag: why, and the byte offset in the tag of the subtag at fault. */
+struct LocaleError
+    reason: LocaleReason
+    offset: usize
+
+/** One subtag of a tag, lower-cased, with its byte offset. */
+private struct Subtag
+    text: string
+    offset: usize
+
+/** A parsed tag: the locale's subtags in canonical case, and the `-u-` keywords. */
+private struct ParsedTag
+    language: string
+    script: string
+    region: string
+    variants: Buf[string]
+    keys: Buf[string]
+    values: Buf[string]
+    offsets: Buf[usize]
+
+private is_alpha(c: u8) -> bool = (c >= u8('a') && c <= u8('z')) || (c >= u8('A') && c <= u8('Z'))
+
+private is_digit(c: u8) -> bool = c >= u8('0') && c <= u8('9')
+
+private all_of(s: string, alpha: bool, digit: bool) -> bool
+    if s.len == 0 then return false
+    for c in s.bytes
+        if !((alpha && is_alpha(c)) || (digit && is_digit(c))) then return false
+    true
+
+private title(s: string) -> string = if s.len == 0 then s else to_upper_ascii(s[0..<1]) + s[1..]
+
+private to_upper_ascii(s: string) -> string = to_upper(s)
+
+private locale_err[T](reason: LocaleReason, offset: usize) -> Result[T, LocaleError] = Err(LocaleError(reason, offset))
+
+/** BCP 47's grandfathered tags, irregular and regular (RFC 5646 §2.2.8). */
+private val Grandfathered = ["en-gb-oed", "i-ami", "i-bnn", "i-default", "i-enochian", "i-hak", "i-klingon", "i-lux",
+    "i-mingo", "i-navajo", "i-pwn", "i-tao", "i-tay", "i-tsu", "sgn-be-fr", "sgn-be-nl", "sgn-ch-de", "art-lojban",
+    "cel-gaulish", "no-bok", "no-nyn", "zh-guoyu", "zh-hakka", "zh-min", "zh-min-nan", "zh-xiang"]
+
+private alias_of(key: string) -> Option[string]
+    for i in 0..<lcol_alias_key.len
+        if lcol_alias_key[i].eq_fold(key) then return Some(lcol_alias_value[i])
+    None
+
+private likely_script(key: string) -> string
+    for i in 0..<lcol_likely_key.len
+        if lcol_likely_key[i] == key then return lcol_likely_script[i]
+    ""
+
+/** Splits a tag at `-` and `_`, lower-cased; an empty subtag is malformed. */
+private subtags(tag: string) -> Result[Buf[Subtag], LocaleError]
+    val out = buf[Subtag]()
+    var start = 0usize
+    for i in 0..tag.len
+        if i == tag.len || tag[i] == u8('-') || tag[i] == u8('_')
+            if i == start then return locale_err(Malformed, start)
+            out.push(Subtag(to_lower(tag[start..<i]), start))
+            start = i + 1
+    Ok(out)
+
+/** Parses a BCP 47 tag (RFC 5646, with RFC 6067's `-u-` extension). */
+private parse_tag(tag: string) -> Result[ParsedTag, LocaleError]
+    var p = ParsedTag("und", "", "", buf[string](), buf[string](), buf[string](), buf[usize]())
+    val parts = subtags(tag)?
+    val lower = join(parts_text(parts).view(), "-")
+
+    for g in Grandfathered
+        // A grandfathered tag with no CLDR alias (`i-default`, `cel-gaulish`) is read as root.
+        if lower == g
+            return alias_of(join(split(lower, "-"), "_")) match
+                Some(replacement) -> parse_tag(replacement)
+                None -> Ok(p)
+
+    var i = 0usize
+    val n = parts.len()
+
+    if parts[0].text == "x"
+        private_use(parts, 0)?
+        return Ok(p)
+
+    val lang = parts[0].text
+    if !(all_of(lang, true, false) && (lang.len == 2 || lang.len == 3 || (lang.len >= 5 && lang.len <= 8) || lang == "root"))
+        return locale_err(Malformed, parts[0].offset)
+    p.language = if lang == "root" then "und" else lang
+    i = 1
+
+    // An extlang (`zh-yue`) is canonicalized to the language it names.
+    var extlangs = 0
+    while i < n && lang.len <= 3 && parts[i].text.len == 3 && all_of(parts[i].text, true, false)
+        if extlangs == 0 then p.language = parts[i].text
+        extlangs += 1
+        if extlangs > 3 then return locale_err(Malformed, parts[i].offset)
+        i += 1
+
+    if i < n && parts[i].text.len == 4 && all_of(parts[i].text, true, false)
+        p.script = title(parts[i].text)
+        i += 1
+
+    if i < n && ((parts[i].text.len == 2 && all_of(parts[i].text, true, false)) || (parts[i].text.len == 3 && all_of(parts[i].text, false, true)))
+        p.region = to_upper_ascii(parts[i].text)
+        i += 1
+
+    while i < n
+        val v = parts[i].text
+        val variant = (v.len >= 5 && v.len <= 8 && all_of(v, true, true)) || (v.len == 4 && is_digit(v[0]) && all_of(v, true, true))
+        if !variant then break
+        val up = to_upper_ascii(v)
+        for w in p.variants
+            if w == up then return locale_err(Malformed, parts[i].offset)
+        p.variants.push(up)
+        i += 1
+
+    val seen = buf[string]()
+    while i < n
+        val s = parts[i].text
+        if s == "x"
+            private_use(parts, i)?
+            return Ok(p)
+        if s.len != 1 || !all_of(s, true, true) then return locale_err(Malformed, parts[i].offset)
+        for t in seen
+            if t == s then return locale_err(Malformed, parts[i].offset)
+        seen.push(s)
+        val singleton = i
+        i += 1
+        if s == "u"
+            // Attributes come first; then keys, each with its value subtags.
+            while i < n && parts[i].text.len >= 3 && parts[i].text.len <= 8 && all_of(parts[i].text, true, true) do i += 1
+            while i < n && parts[i].text.len == 2 && all_of(parts[i].text, true, true) && is_alpha(parts[i].text[1])
+                val key = parts[i].text
+                val key_at = parts[i].offset
+                i += 1
+                val vals = buf[string]()
+                while i < n && parts[i].text.len >= 3 && parts[i].text.len <= 8 && all_of(parts[i].text, true, true)
+                    vals.push(parts[i].text)
+                    i += 1
+                // Only a key's first occurrence carries meaning (UTS #35 §3.2.1).
+                var dup = false
+                for k in p.keys
+                    if k == key then dup = true
+                if !dup
+                    p.keys.push(key)
+                    p.values.push(join(vals.view(), "-"))
+                    p.offsets.push(key_at)
+        else
+            while i < n && parts[i].text.len >= 2 && parts[i].text.len <= 8 && all_of(parts[i].text, true, true) do i += 1
+        if i == singleton + 1 then return locale_err(Malformed, parts[singleton].offset)
+
+    Ok(p)
+
+private parts_text(parts: Buf[Subtag]) -> Buf[string]
+    val out = buf[string]()
+    for s in parts do out.push(s.text)
+    out
+
+/** A private-use sequence `x-…` from `at` to the end: subtags of 1 to 8 alphanumerics. */
+private private_use(parts: Buf[Subtag], at: usize) -> Result[unit, LocaleError]
+    if at + 1 >= parts.len() then return locale_err(Malformed, parts[at].offset)
+    for k in at + 1..<parts.len()
+        val t = parts[k].text
+        if t.len > 8 || !all_of(t, true, true) then return locale_err(Malformed, parts[k].offset)
+    Ok(())
+
+/** The locale id the lookup starts from: aliases applied, the likely script added or dropped. */
+private lookup_id(p: ParsedTag) -> string
+    var lang = p.language
+    var script = p.script
+    var region = p.region
+
+    alias_of(lang) match
+        Some(r) ->
+            val rs = split(r, "_")
+            lang = rs[0]
+            for k in 1..<rs.len
+                if rs[k].len == 4 && script.len == 0 then script = rs[k]
+                elif rs[k].len != 4 && region.len == 0 then region = rs[k]
+        None -> ()
+
+    if lang == "und" || lang == "root" then return "root"
+
+    val own = likely_script(lang)
+    if script.len == 0 && region.len > 0 then script = likely_script(lang + "_" + region)
+    if script == own then script = ""
+
+    var id = lang
+    if script.len > 0 then id = id + "_" + script
+    if region.len > 0 then id = id + "_" + region
+    for v in p.variants do id = id + "_" + v
+    id
+
+/** The collation parent of a locale id: CLDR's parent locale, else its truncation, else root. */
+private parent_id(id: string) -> string
+    for i in 0..<lcol_parent_key.len
+        if lcol_parent_key[i] == id then return lcol_parent_value[i]
+    id.last_index_of("_") match
+        Some(k) -> id[0..<k]
+        None -> "root"
+
+/** The fallback chain of a locale id, ending at root. */
+private chain_of(id: string) -> Buf[string]
+    val out = buf[string]()
+    var at = id
+    loop
+        out.push(at)
+        if at == "root" then break
+        at = parent_id(at)
+    out
+
+private locale_index(id: string) -> int
+    for i in 0..<lcol_locale.len
+        if lcol_locale[i] == id then return int(i)
+    -1
+
+/** The index of collation type `kind` of the first locale in the chain that has it, or -1. */
+private find_type(chain: Buf[string], kind: string) -> int
+    for id in chain
+        val l = locale_index(id)
+        if l < 0 then continue
+        for c in 0..<lcol_coll_locale.len
+            if int(lcol_coll_locale[c]) == l && lcol_coll_type[c] == kind then return int(c)
+    -1
+
+/** The chain's `defaultCollation`, or `standard`. */
+private default_type(chain: Buf[string]) -> string
+    for id in chain
+        val l = locale_index(id)
+        if l >= 0 && lcol_default[usize(l)].len > 0 then return lcol_default[usize(l)]
+    "standard"
+
+/** CLDR's name of a BCP 47 `co` value. */
+private cldr_type(co: string) -> string =
+    if co == "phonebk" then "phonebook"
+    elif co == "trad" then "traditional"
+    elif co == "dict" then "dictionary"
+    elif co == "gb2312" then "gb2312han"
+    else co
+
+/** The rules of `kind` (a BCP 47 `co` value) for `lang`, as `[import]` reads them. */
+private[collation] import_resolver(lang: string, kind: string) -> Option[string]
+    val p = parse_tag(lang) match
+        Ok(p) -> p
+        Err(_) -> return None
+    val c = find_type(chain_of(lookup_id(p)), cldr_type(to_lower(kind)))
+    if c < 0 then None else Some(lcol_coll_rules[usize(c)])
+
+/** The rules `collator` compiles for a tag: the chosen type's index, after the fallbacks. */
+private choose(chain: Buf[string], co: string) -> usize
+    val fallback = default_type(chain)
+    val wanted = if co.len == 0 || co.starts_with("private") then fallback else cldr_type(co)
+    var c = find_type(chain, wanted)
+    if c < 0 && wanted.starts_with("search") then c = find_type(chain, "search")
+    if c < 0 then c = find_type(chain, fallback)
+    if c < 0 then c = find_type(chain, "standard")
+    usize(c)
+
+/** The collation for a BCP 47 locale tag: CLDR's tailoring for the locale (falling back through
+ * its parents to root), of the `-u-co-` type when the locale has it, with the `-u-` collation
+ * keywords `ks`, `ka`, `kb`, `kc`, `kf`, `kn`, `kr`, `kv` (and `kk`, accepted: input is always
+ * normalized) applied over the tailoring's own settings. `_` separates subtags as well as `-`, and
+ * case is ignored. An unknown but well-formed locale or `co` type falls back, as ICU's does; a tag
+ * that is not well-formed, or a keyword value the key does not take, is an error.
+ */
+collator(tag: string) -> Result[Collation, LocaleError]
+    val p = parse_tag(tag)?
+    var co = ""
+    for k in 0..<p.keys.len()
+        if p.keys[k] == "co" then co = p.values[k]
+
+    val chain = chain_of(lookup_id(p))
+    val c = choose(chain, co)
+    var coll = tailor_with_imports(lcol_coll_rules[c], Cldr, (lang, kind) -> import_resolver(lang, kind)) match
+        Ok(x) -> x
+        Err(_) -> return locale_err(BadRules, 0)
+
+    for k in 0..<p.keys.len()
+        apply_keyword(&coll, p.keys[k], p.values[k], p.offsets[k])?
+    Ok(coll)
+
+/** The locale and collation type `collator(tag)` uses, as `lang[_Script][_REGION]/type`: the
+ * locale that defines the type (`root` for the root collation).
+ */
+collator_source(tag: string) -> Result[string, LocaleError]
+    val p = parse_tag(tag)?
+    var co = ""
+    for k in 0..<p.keys.len()
+        if p.keys[k] == "co" then co = p.values[k]
+    val c = choose(chain_of(lookup_id(p)), co)
+    Ok(lcol_locale[usize(lcol_coll_locale[c])] + "/" + lcol_coll_type[c])
+
+/** A boolean keyword value: `true`, `false`, or none (UTS #35: a key with no value means true). */
+private flag(value: string, at: usize) -> Result[bool, LocaleError] =
+    if value == "true" || value.len == 0 then Ok(true)
+    elif value == "false" then Ok(false)
+    else locale_err(BadKeywordValue, at)
+
+private apply_keyword(c: *Collation, key: string, value: string, at: usize) -> Result[unit, LocaleError]
+    if key == "ks"
+        c.options.strength = if value == "level1" then 1u8 elif value == "level2" then 2u8 elif value == "level3" then 3u8
+            elif value == "level4" then 4u8 elif value == "identic" then Identical else return locale_err(BadKeywordValue, at)
+    elif key == "ka"
+        c.options.alternate = if value == "noignore" then NonIgnorable elif value == "shifted" then Shifted else return locale_err(BadKeywordValue, at)
+    elif key == "kb"
+        c.options.backwards_secondary = flag(value, at)?
+    elif key == "kc"
+        c.options.case_level = flag(value, at)?
+    elif key == "kn"
+        c.options.numeric = flag(value, at)?
+    elif key == "kk"
+        flag(value, at)?
+    elif key == "kf"
+        c.options.case_first = if value == "upper" then Upper elif value == "lower" then Lower elif value == "false" then Off else return locale_err(BadKeywordValue, at)
+    elif key == "kv"
+        c.options.max_variable = if value == "space" then Space elif value == "punct" then Punct elif value == "symbol" then Symbol
+            elif value == "currency" then Currency else return locale_err(BadKeywordValue, at)
+    elif key == "kr"
+        if value.len == 0 then return locale_err(BadKeywordValue, at)
+        reordering(split(value, "-")) match
+            Ok(r) -> c.options.reorder = r
+            Err(_) -> return locale_err(BadKeywordValue, at)
+    Ok(())

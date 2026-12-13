@@ -1,0 +1,486 @@
+module sh.sysl.unicode.collation
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.time.monotonic
+import sh.sysl.unicode.collation.locales.*
+
+// Per-locale collation: every CLDR tailoring builds, the locale lookup and its fallbacks, BCP 47
+// parsing, the `-u-` keywords, and hand tests per locale family.
+
+private coll(tag: string) -> Collation = collator(tag).unwrap()
+
+/** Whether `xs` is in strictly increasing order under the collation of `tag`. */
+private ascending(tag: string, xs: []const string) -> bool
+    val c = coll(tag)
+    for i in 1..<xs.len
+        if c.compare(xs[i - 1], xs[i]) != -1
+            println("not ascending under", tag, ":", xs[i - 1], xs[i])
+            return false
+    true
+
+/** -1, 0 or 1 as `tag`'s collation orders `a` and `b` at `strength`. */
+private at(tag: string, strength: u8, a: string, b: string) -> int
+    var c = coll(tag)
+    c.options.strength = strength
+    c.compare(a, b)
+
+private source(tag: string) -> string = collator_source(tag).unwrap()
+
+private refused(tag: string) -> LocaleError = collator(tag).unwrap_err()
+
+// ---------------------------------------------------------------- locale families
+
+@test
+german_phonebook_sorts_umlauts_as_vowel_plus_e()
+    assert(ascending("de-u-co-phonebk", ["ad", "\u{E4}", "af"]))
+    assert_eq(at("de-u-co-phonebk", 1, "\u{E4}z", "af"), -1)
+    assert_eq(at("de-u-co-phonebk", 1, "\u{E4}", "ae"), 0)
+    assert_eq(at("de-u-co-phonebk", 2, "ae", "\u{E4}"), -1)
+    // Standard German is the root order: ä is a with a secondary difference.
+    assert_eq(at("de", 1, "\u{E4}z", "af"), 1)
+    assert_eq(at("de", 1, "\u{E4}", "a"), 0)
+
+@test
+swedish_and_finnish_put_a_ring_a_umlaut_o_umlaut_after_z()
+    assert(ascending("sv", ["z", "\u{E5}", "\u{E4}", "\u{F6}"]))
+    assert(ascending("fi", ["z", "\u{E5}", "\u{E4}", "\u{F6}"]))
+    // v and w are separate letters in today's Swedish and Finnish, secondary-different in
+    // traditional Finnish.
+    assert_eq(at("sv", 1, "v", "w"), -1)
+    assert_eq(at("fi", 1, "wa", "vb"), 1)
+    assert_eq(at("fi-u-co-trad", 1, "wa", "vb"), -1)
+    assert_eq(at("fi-u-co-trad", 1, "w", "v"), 0)
+
+@test
+traditional_spanish_has_ch_and_ll_as_letters()
+    assert(ascending("es-u-co-trad", ["cz", "ch", "d"]))
+    assert(ascending("es-u-co-trad", ["lz", "ll", "m"]))
+    assert(ascending("es", ["ch", "cz", "d"]))
+    assert(ascending("es", ["nz", "\u{F1}", "o"]))
+    assert(ascending("es-u-co-trad", ["nz", "\u{F1}", "o"]))
+
+@test
+danish_and_norwegian_sort_aa_as_a_ring()
+    for tag in ["da", "nb", "nn", "no"]
+        assert(ascending(tag, ["z", "\u{E6}", "\u{F8}", "\u{E5}"]))
+        assert(ascending(tag, ["z", "\u{F8}", "aa"]))
+        assert_eq(at(tag, 1, "aa", "\u{E5}"), 0)
+    // Danish makes aa a tertiary variant of å, Norwegian a secondary one.
+    assert_eq(at("da", 2, "aa", "\u{E5}"), 0)
+    assert_eq(at("da", 3, "\u{C5}", "aa"), -1)
+    for tag in ["nb", "nn", "no"]
+        assert_eq(at(tag, 2, "\u{E5}", "aa"), -1)
+    // Danish puts upper case first.
+    assert(ascending("da", ["A", "a"]))
+    assert(ascending("nb", ["a", "A"]))
+
+@test
+japanese_orders_latin_kana_kanji_and_kana_at_the_quaternary_level()
+    assert(ascending("ja", ["a", "\u{3042}", "\u{4E9C}"]))
+    assert(ascending("ja", ["\u{3042}", "\u{3044}", "\u{3046}"]))
+    // Hiragana before katakana, a difference only at the quaternary level.
+    assert_eq(at("ja", 3, "\u{3042}", "\u{30A2}"), 0)
+    assert_eq(at("ja", 4, "\u{3042}", "\u{30A2}"), -1)
+    // A small kana before the large one, at the tertiary level.
+    assert_eq(at("ja", 3, "\u{3041}", "\u{3042}"), -1)
+    assert_eq(at("ja", 2, "\u{3041}", "\u{3042}"), 0)
+    // The length mark sorts as the vowel it lengthens.
+    assert_eq(at("ja", 1, "\u{30AB}\u{30FC}", "\u{30AB}\u{30A2}"), 0)
+
+@test
+chinese_pinyin_and_stroke_orders()
+    // 阿 ā before 爸 bà before 词 cí in pinyin; Han before Latin (reorder Hani).
+    assert(ascending("zh", ["\u{963F}", "\u{7238}", "\u{8BCD}", "a"]))
+    assert(ascending("zh-u-co-pinyin", ["\u{963F}", "\u{7238}", "\u{8BCD}"]))
+    // Stroke counts: 一 (1) 二 (2) 三 (3) 四 (5).
+    assert(ascending("zh-u-co-stroke", ["\u{4E00}", "\u{4E8C}", "\u{4E09}", "\u{56DB}"]))
+    assert(ascending("zh-TW", ["\u{4E00}", "\u{4E8C}", "\u{4E09}", "\u{56DB}"]))
+    // Pinyin vowels with tones are secondary-different.
+    assert_eq(at("zh", 1, "\u{101}", "a"), 0)
+    assert_eq(at("zh", 2, "a", "\u{101}"), 1)
+
+@test
+korean_hangul_then_hanja_then_latin()
+    // Each hanja sorts with the hangul syllable of its reading: 佳 is read 가.
+    assert(ascending("ko", ["\u{AC00}", "\u{4F73}", "\u{AC01}", "\u{B098}", "a"]))
+    assert_eq(at("ko", 1, "\u{AC00}", "\u{4F73}"), 0)
+    assert_eq(at("ko", 2, "\u{AC00}", "\u{4F73}"), -1)
+    assert_eq(at("ko", 2, "\u{4F3D}", "\u{4F73}"), -1)
+    assert(ascending("ko", ["\u{AC00}", "\u{AC01}", "\u{AC04}"]))
+    assert(ascending("ko-u-co-unihan", ["\u{AC00}", "\u{4E00}", "a"]))
+
+@test
+arabic_and_hebrew_sort_their_script_first()
+    assert(ascending("ar", ["\u{627}", "\u{628}", "a"]))
+    assert(ascending("he", ["\u{5D0}", "\u{5D1}", "a"]))
+    assert(ascending("en", ["a", "\u{5D0}", "\u{627}"]))
+
+@test
+thai_prevowels_sort_after_their_consonant()
+    // กา (ko + aa) < เก (e + ko) < ข: the prevowel เ weighs after the consonant it precedes.
+    assert(ascending("th", ["\u{E01}\u{E32}", "\u{E40}\u{E01}", "\u{E02}"]))
+    // Thai shifts punctuation.
+    assert_eq(at("th", 3, "a-b", "ab"), 0)
+
+@test
+hindi_sorts_devanagari_first()
+    assert(ascending("hi", ["\u{915}", "\u{916}", "a"]))
+    assert(ascending("hi", ["\u{905}", "\u{906}", "\u{915}"]))
+
+@test
+lithuanian_puts_y_between_i_and_j()
+    assert(ascending("lt", ["i", "y", "j", "k"]))
+    assert_eq(at("lt", 1, "y", "i"), 0)
+    assert(ascending("lt", ["z", "\u{17E}"]))
+    assert(ascending("en", ["i", "j", "k", "y"]))
+
+// ---------------------------------------------------------------- the lookup
+
+@test
+locales_fall_back_through_their_parents()
+    assert_eq(source("de"), "root/standard")
+    assert_eq(source("de-u-co-phonebk"), "de/phonebook")
+    assert_eq(source("de-AT-u-co-phonebk"), "de_AT/phonebook")
+    assert_eq(source("de-AT-u-co-search"), "de/search")
+    assert_eq(source("de-Latn-AT-u-co-phonebk"), "de_AT/phonebook")
+    assert_eq(source("de-CH-u-co-phonebk"), "de/phonebook")
+    assert_eq(source("sv-FI"), "sv/standard")
+    assert_eq(source("nb"), "no/standard")
+    assert_eq(source("nn-NO"), "no/standard")
+    assert_eq(source("en-US-POSIX"), "en_US_POSIX/standard")
+    assert_eq(source("en-US"), "root/standard")
+    assert_eq(source("fr-CA"), "fr_CA/standard")
+
+@test
+script_and_region_choose_the_script_variant()
+    assert_eq(source("zh"), "zh/pinyin")
+    assert_eq(source("zh-CN"), "zh/pinyin")
+    assert_eq(source("zh-Hans-SG"), "zh/pinyin")
+    assert_eq(source("zh-TW"), "zh/stroke")
+    assert_eq(source("zh-HK"), "zh/stroke")
+    assert_eq(source("zh-Hant"), "zh/stroke")
+    assert_eq(source("zh-Hant-u-co-pinyin"), "zh/pinyin")
+    assert_eq(source("zh-u-co-zhuyin"), "zh/zhuyin")
+    assert_eq(source("yue"), "zh/stroke")
+    assert_eq(source("yue-Hans"), "zh/pinyin")
+    assert_eq(source("sr"), "sr/standard")
+    assert_eq(source("sr-Latn"), "sr_Latn/standard")
+    assert_eq(source("sr-ME"), "sr_Latn/standard")
+    assert_eq(source("sr-Cyrl-ME"), "sr/standard")
+    assert_eq(source("bs-Cyrl"), "bs_Cyrl/standard")
+    assert_eq(source("ff-Adlm"), "ff_Adlm/standard")
+
+@test
+the_type_falls_back_to_the_default_then_standard()
+    // An unknown type, a private one and an empty one select the locale's default type.
+    assert_eq(source("zh-u-co-phonebk"), "zh/pinyin")
+    assert_eq(source("zh-u-co-private-pinyin"), "zh/pinyin")
+    assert_eq(source("zh-u-co"), "zh/pinyin")
+    assert_eq(source("de-u-co-nonsense"), "root/standard")
+    // `searchjl` falls back to `search`.
+    assert_eq(source("ko-u-co-searchjl"), "ko/searchjl")
+    assert_eq(source("de-u-co-searchjl"), "de/search")
+    assert_eq(source("de-u-co-standard"), "root/standard")
+    assert_eq(source("root-u-co-emoji"), "root/emoji")
+    assert_eq(source("es-u-co-trad"), "es/traditional")
+
+@test
+aliases_and_grandfathered_tags_are_canonicalized()
+    assert_eq(source("iw"), "he/standard")
+    assert_eq(source("in"), "root/standard")
+    assert_eq(source("no-bok"), "no/standard")
+    assert_eq(source("zh-guoyu"), "zh/pinyin")
+    assert_eq(source("zh-hakka"), "root/standard")
+    assert_eq(source("i-klingon"), "root/standard")
+    assert_eq(source("i-default"), "root/standard")
+    assert_eq(source("en-GB-oed"), "root/standard")
+    assert_eq(source("zh-yue"), "zh/stroke")
+    assert_eq(source("sh"), "sr_Latn/standard")
+    assert_eq(source("tl"), "fil/standard")
+    assert_eq(source("deu"), "root/standard")
+    assert_eq(source("swe"), "sv/standard")
+
+@test
+case_and_separators_do_not_matter()
+    assert_eq(source("DE-u-CO-PHONEBK"), "de/phonebook")
+    assert_eq(source("de_AT_u_co_phonebk"), "de_AT/phonebook")
+    assert_eq(source("zH-hAnT-tw"), "zh/stroke")
+    assert_eq(source("SR-latn"), "sr_Latn/standard")
+    assert_eq(at("DE-U-CO-PHONEBK", 1, "\u{E4}", "ae"), 0)
+
+@test
+unknown_and_private_use_tags_fall_back_to_root()
+    for tag in ["und", "root", "qaa", "xyz-ZZ", "tlh", "x-private", "x-a-b", "en-x-sv", "und-u-co-phonebk", "abcde", "zz-999"]
+        assert_eq(source(tag), "root/standard")
+    assert_eq(source("sv-x-de"), "sv/standard")
+    assert_eq(source("sv-a-ext-u-co-trad"), "sv/traditional")
+    assert_eq(source("de-1996-u-co-phonebk"), "de/phonebook")
+    assert_eq(source("sl-rozaj-biske"), "sl/standard")
+
+@test
+extensions_and_attributes_parse()
+    assert_eq(source("de-a-foo-u-attr-co-phonebk"), "de/phonebook")
+    assert_eq(source("de-u-ca-gregory-co-phonebk"), "de/phonebook")
+    assert_eq(source("de-t-en-u-co-phonebk"), "de/phonebook")
+    assert_eq(source("de-u-co-phonebk-x-u-co-trad"), "de/phonebook")
+
+@test
+malformed_tags_are_errors_with_the_offset()
+    assert(refused("").reason == Malformed)
+    assert(refused("-").reason == Malformed)
+    assert(refused("de-").reason == Malformed)
+    assert_eq(refused("de--AT").offset, 3)
+    assert_eq(refused("d").offset, 0)
+    assert_eq(refused("toolonglang").offset, 0)
+    assert_eq(refused("d3").offset, 0)
+    assert_eq(refused("de-AT-AT").offset, 6)
+    assert_eq(refused("de-u").offset, 3)
+    assert_eq(refused("de-x").offset, 3)
+    assert_eq(refused("de-x-toolongsubtag").offset, 5)
+    assert_eq(refused("de-u-co-phonebk-u-kn").offset, 16)
+    assert_eq(refused("sl-rozaj-rozaj").offset, 9)
+    assert_eq(refused("de-AT-$").offset, 6)
+    assert_eq(refused("zh-yue-yue-yue-yue").offset, 15)
+    assert_eq(refused("de-u-co-toolongvalue").offset, 8)
+
+// ---------------------------------------------------------------- the -u- keywords
+
+@test
+strength_keyword()
+    assert_eq(coll("en-u-ks-level1").options.strength, 1u8)
+    assert_eq(coll("en-u-ks-level2").options.strength, 2u8)
+    assert_eq(coll("en-u-ks-level3").options.strength, 3u8)
+    assert_eq(coll("en-u-ks-level4").options.strength, 4u8)
+    assert_eq(coll("en-u-ks-identic").options.strength, Identical)
+    assert_eq(coll("en-u-ks-LEVEL1").compare("a", "A"), 0)
+    val e = refused("en-u-ks-level5")
+    assert(e.reason == BadKeywordValue)
+    assert_eq(e.offset, 5)
+    assert(refused("en-u-ks").reason == BadKeywordValue)
+    assert(refused("en-u-ks-primary").reason == BadKeywordValue)
+
+@test
+alternate_keyword()
+    assert(coll("en-u-ka-shifted").options.alternate == Shifted)
+    assert(coll("en-u-ka-noignore").options.alternate == NonIgnorable)
+    assert(coll("th-u-ka-noignore").options.alternate == NonIgnorable)
+    assert(coll("th").options.alternate == Shifted)
+    assert_eq(coll("en-u-ka-shifted").compare("a-b", "ab"), 0)
+    assert(refused("en-u-ka-blanked").reason == BadKeywordValue)
+    assert(refused("en-u-ka").reason == BadKeywordValue)
+
+@test
+boolean_keywords()
+    for key in ["kb", "kc", "kn", "kk"]
+        assert(collator("en-u-" + key + "-true").is_ok())
+        assert(collator("en-u-" + key + "-false").is_ok())
+        assert(collator("en-u-" + key).is_ok())
+        assert(refused("en-u-" + key + "-yes").reason == BadKeywordValue)
+        assert(refused("en-u-" + key + "-maybe").reason == BadKeywordValue)
+    assert(coll("en-u-kb").options.backwards_secondary)
+    assert(coll("fr-CA").options.backwards_secondary)
+    assert(!coll("fr-CA-u-kb-false").options.backwards_secondary)
+    assert(coll("en-u-kc-true").options.case_level)
+    assert(coll("en-u-kn").options.numeric)
+    assert(!coll("en-u-kn-false").options.numeric)
+    assert(ascending("en-u-kn", ["2", "10", "100"]))
+    assert(ascending("en", ["10", "100", "2"]))
+
+@test
+case_first_keyword()
+    assert(coll("en-u-kf-upper").options.case_first == Upper)
+    assert(coll("en-u-kf-lower").options.case_first == Lower)
+    assert(coll("da").options.case_first == Upper)
+    assert(coll("da-u-kf-false").options.case_first == Off)
+    assert(ascending("en-u-kf-upper", ["A", "a", "B", "b"]))
+    assert(ascending("en-u-kf-lower", ["a", "A", "b", "B"]))
+    assert(refused("en-u-kf-true").reason == BadKeywordValue)
+    assert(refused("en-u-kf-off").reason == BadKeywordValue)
+    assert(refused("en-u-kf").reason == BadKeywordValue)
+
+@test
+max_variable_keyword()
+    assert(coll("en-u-kv-space").options.max_variable == Space)
+    assert(coll("en-u-kv-punct").options.max_variable == Punct)
+    assert(coll("en-u-kv-symbol").options.max_variable == Symbol)
+    assert(coll("en-u-kv-currency").options.max_variable == Currency)
+    assert_eq(coll("en-u-ka-shifted-kv-currency").compare("a$b", "ab"), 0)
+    assert_eq(coll("en-u-ka-shifted-kv-space").compare("a$b", "ab"), -1)
+    assert(refused("en-u-kv-digit").reason == BadKeywordValue)
+    assert(refused("en-u-kv").reason == BadKeywordValue)
+
+@test
+reorder_keyword()
+    assert(ascending("en-u-kr-grek-latn", ["\u{3A9}", "a"]))
+    assert(ascending("en-u-kr-latn-grek", ["a", "\u{3A9}"]))
+    assert(ascending("en-u-kr-latn-digit", ["a", "1"]))
+    assert(ascending("en", ["1", "a"]))
+    assert(ascending("ar-u-kr-latn", ["a", "\u{628}"]))
+    assert(refused("en-u-kr-nonsense").reason == BadKeywordValue)
+    assert(refused("en-u-kr-latn-latn").reason == BadKeywordValue)
+    assert(refused("en-u-kr").reason == BadKeywordValue)
+    assert_eq(refused("en-u-kn-kr-zzzzzz").offset, 8)
+
+@test
+default_restores_the_locales_own_reordering()
+    // Greek reorders Grek first; `default` keeps it, `others` resets to the root order.
+    assert(ascending("el", ["\u{3A9}", "a"]))
+    assert(ascending("el-u-kr-default", ["\u{3A9}", "a"]))
+    assert(ascending("el-u-kr-others", ["a", "\u{3A9}"]))
+    assert(ascending("en-u-kr-default", ["a", "\u{3A9}"]))
+    // Setting `default` on a built collation after another reordering restores the rules' one.
+    var c = coll("el-u-kr-latn")
+    assert_eq(c.compare("a", "\u{3A9}"), -1)
+    c.options.reorder = reordering(["default"]).unwrap()
+    assert_eq(c.compare("\u{3A9}", "a"), -1)
+    c.options.reorder = reordering(["DEFAULT"]).unwrap()
+    assert_eq(c.compare("\u{3A9}", "a"), -1)
+    c.options.reorder = no_reordering()
+    assert_eq(c.compare("a", "\u{3A9}"), -1)
+    // Rules that reorder nothing have the root order as their own.
+    var r = tailor("&a<b", Cldr).unwrap()
+    r.options.reorder = reordering(["default"]).unwrap()
+    assert_eq(r.compare("a", "\u{3A9}"), -1)
+    // A reordering from imported rules is the collation's own.
+    assert(ascending("ja-u-kr-default", ["a", "\u{3042}", "\u{4E9C}", "\u{3A9}"]))
+    // Options of their own read `default` as the root order.
+    var o = cldr_options()
+    o.reorder = reordering(["default"]).unwrap()
+    assert_eq(compare("\u{3A9}", "a", o), 1)
+    assert(reordering(["default"]).unwrap().is_default())
+    assert(!reordering(["others"]).unwrap().is_default())
+    assert(!no_reordering().is_default())
+    assert(refused("el-u-kr-default-latn").reason == BadKeywordValue)
+
+/** The number of 16-bit units of each level of a key, the levels split at the `0000` unit. */
+private level_units(key: Buf[u8]) -> Buf[int]
+    val out = buf[int]()
+    var n = 0
+    var i = 0usize
+    while i + 1 < key.len()
+        if key[i] == 0 && key[i + 1] == 0
+            out.push(n)
+            n = 0
+        else
+            n += 1
+        i += 2
+    out.push(n)
+    out
+
+private units_are(key: Buf[u8], want: []const int) -> bool
+    val got = level_units(key)
+    if got.len() != want.len
+        println("levels:", got.len(), "want", want.len)
+        return false
+    for i in 0..<want.len
+        if got[i] != want[i]
+            println("level", i, "has", got[i], "units, want", want[i])
+            return false
+    true
+
+@test
+the_case_level_counts_what_icu_counts()
+    var o = cldr_options()
+    o.case_level = true
+    // Above strength 1, every element with a secondary weight has a case: a and the acute.
+    assert(units_are(sort_key("a\u{301}", o), [1, 2, 2, 2]))
+    // At strength 1, only the primary elements.
+    o.strength = 1
+    assert(units_are(sort_key("a\u{301}", o), [1, 1]))
+    // A Han character's implicit pair is one element.
+    o.strength = 3
+    assert(units_are(sort_key("\u{4E00}", o), [2, 1, 1, 1]))
+    o.strength = 1
+    assert(units_are(sort_key("\u{4E00}", o), [2, 1]))
+    // Without the case level there is no such level.
+    o.case_level = false
+    o.strength = 3
+    assert(units_are(sort_key("a\u{301}", o), [1, 2, 2]))
+
+@test
+case_first_ranks_are_icus()
+    // Lower first and off keep the case bits: lower, mixed, upper as 1, 2, 3.
+    assert_eq(tertiary_case_rank(CaseLower, true, Lower), 1u128)
+    assert_eq(tertiary_case_rank(CaseMixed, true, Lower), 2u128)
+    assert_eq(tertiary_case_rank(CaseUpper, true, Lower), 3u128)
+    // Upper first flips them on an element with a secondary weight …
+    assert_eq(tertiary_case_rank(CaseUpper, true, Upper), 1u128)
+    assert_eq(tertiary_case_rank(CaseMixed, true, Upper), 2u128)
+    assert_eq(tertiary_case_rank(CaseLower, true, Upper), 3u128)
+    // … and raises a tertiary ignorable's by one.
+    assert_eq(tertiary_case_rank(CaseLower, false, Upper), 1u128)
+    assert_eq(tertiary_case_rank(CaseUpper, false, Upper), 3u128)
+    assert_eq(case_level_weight(CaseLower, Off), 1u128)
+    assert_eq(case_level_weight(CaseUpper, Off), 3u128)
+    assert_eq(case_level_weight(CaseUpper, Upper), 1u128)
+    assert_eq(case_level_weight(CaseLower, Upper), 3u128)
+    // A combining mark under upper first ranks as a lower-case element: after an upper-case letter
+    // with the same weights below, with a tertiary difference.
+    assert(ascending("en-u-kf-upper", ["A", "a", "\u{C1}", "\u{E1}"]))
+    assert(ascending("en-u-kf-upper-kc", ["A", "a", "\u{C1}", "\u{E1}"]))
+    assert(ascending("en-u-kf-lower-kc", ["a", "A", "\u{E1}", "\u{C1}"]))
+    assert_eq(at("en-u-kc", 1, "a", "A"), -1)
+    assert_eq(at("en-u-kc-kf-upper", 1, "A", "a"), -1)
+    assert_eq(at("en-u-kc", 2, "a\u{301}", "A\u{301}"), -1)
+
+@test
+the_first_occurrence_of_a_key_wins()
+    assert(!coll("en-u-kn-false-kn-true").options.numeric)
+    assert_eq(source("de-u-co-phonebk-co-search"), "de/phonebook")
+
+@test
+unknown_keys_are_ignored()
+    assert(collator("en-u-ca-gregory-nu-arab-hc-h23").is_ok())
+    assert_eq(source("de-u-nu-thai-co-phonebk"), "de/phonebook")
+
+@test
+the_cldr_root_gap_lies_between_the_last_regular_primary_and_han()
+    val t = root_tables(Cldr)
+    val g = root_gap(t)
+    // `[last regular]` is position 9; Han's boundary is a group start.
+    assert_eq(g.0, primary(t.positions[9]) + 1)
+    var han_start = false
+    for s in t.group_start
+        if s == g.1 then han_start = true
+    assert(han_start)
+    assert_eq(root_tables(Cldr).implicit_weights(0x4E00).0 > g.1, true)
+
+@test
+han_tailored_after_last_regular_moves_with_han()
+    val c = tailor("[reorder Hani]&[last regular]<*\u{4E8C}\u{4E00}", Cldr).unwrap()
+    assert_eq(c.compare("\u{4E8C}", "\u{4E00}"), -1)
+    assert_eq(c.compare("\u{4E00}", "a"), -1)
+    assert_eq(c.compare("\u{4E8C}", "a"), -1)
+    assert_eq(c.compare("\u{4E8C}", "\u{4E09}"), -1)
+    val plain = tailor("&[last regular]<*\u{4E8C}\u{4E00}", Cldr).unwrap()
+    assert_eq(plain.compare("a", "\u{4E8C}"), -1)
+    assert_eq(plain.compare("\u{4E00}", "\u{4E09}"), -1)
+
+@test
+every_cldr_collation_type_builds()
+    var bytes = 0usize
+    var slowest = 0i64
+    var slowest_name = ""
+    var refused = 0
+    val t0 = monotonic()
+    for c in 0..<lcol_coll_type.len
+        val s = monotonic()
+        val name = lcol_locale[usize(lcol_coll_locale[c])] + "/" + lcol_coll_type[c]
+        tailor_with_imports(lcol_coll_rules[c], Cldr, (lang, kind) -> import_resolver(lang, kind)) match
+            Ok(x) -> bytes += x.table_bytes()
+            Err(e) ->
+                val r = lcol_coll_rules[c]
+                val end = if e.offset + 40 < r.len then e.offset + 40 else r.len
+                println("refused:", name, e.reason, "offset", e.offset, r[e.offset..<end])
+                refused += 1
+        val took = (monotonic() - s).us
+        if took > slowest
+            slowest = took
+            slowest_name = name
+    var rules = 0usize
+    for r in lcol_coll_rules do rules += r.len
+    println("every type:", lcol_coll_type.len, "types,", (monotonic() - t0).us / 1000, "ms; slowest", slowest_name, slowest / 1000,
+        "ms; compiled tables", bytes, "bytes; rule text", rules, "bytes")
+    assert_eq(refused, 0)
+    assert_eq(lcol_coll_type.len, 151)
