@@ -1,0 +1,309 @@
+module sh.sysl.unicode.collation
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{from_utf8, parse_int_base}
+import sh.sysl.unicode.collation.data.*
+
+// The generated DUCET tables hold what `allkeys.txt` says: known elements, expansions,
+// contractions, implicit weights and the variable boundary, then every entry of the vendored
+// `allkeys.txt` read back through the lookups.
+
+private one(a: u32) -> Buf[u32]
+    val out = buf[u32]()
+    out.push(a)
+    out
+
+private two(a: u32, b: u32) -> Buf[u32]
+    val out = one(a)
+    out.push(b)
+    out
+
+private hexv(s: string) -> u32 = u32(parse_int_base(s.trim(), 16).unwrap())
+
+@test
+the_tables_are_for_ducet_18()
+    assert_eq(ucol_version, "18.0.0")
+    assert_eq(ducet_version, "18.0.0")
+
+/** The README's examples, as written there. */
+@test
+the_readme_examples_hold()
+    assert_eq(primary(elements(0x61)[0]), 0x2485u32)
+    val (p, q) = implicit_weights(0x4E00)
+    assert_eq(p, 0xFB40u32)
+    assert_eq(q, 0xCE00u32)
+
+@test
+an_element_packs_and_unpacks_each_weight()
+    val ce = element(0xFFFF, 0x1FF, 0x1F, true)
+    assert_eq(primary(ce), 0xFFFFu32)
+    assert_eq(secondary(ce), 0x1FFu32)
+    assert_eq(tertiary(ce), 0x1Fu32)
+    assert(is_variable(ce))
+    assert_eq(element(0, 0, 0, false), 0u32)
+    assert(!is_variable(element(0x2485, 0x20, 0x02, false)))
+
+@test
+a_plain_letter_is_one_element()
+    assert(elements(0x61) == one(element(0x2485, 0x20, 0x02, false)))
+    assert((trie_value(0x61) & UcolSingle) != 0)
+    assert(has_entry(0x61))
+
+@test
+a_capital_differs_from_its_small_letter_only_at_the_third_level()
+    val a = elements(0x61)[0]
+    val b = elements(0x41)[0]
+    assert_eq(primary(a), primary(b))
+    assert_eq(secondary(a), secondary(b))
+    assert(tertiary(a) < tertiary(b))
+
+@test
+a_precomposed_letter_is_an_expansion_of_two()
+    assert(elements(0xE9) == two(element(0x24F8, 0x20, 0x02, false), element(0x0000, 0x24, 0x02, false)))
+    assert_eq(trie_value(0xE9) >> 24, 2u32)
+
+@test
+the_longest_expansion_has_the_maximum_length_and_carries_variable_elements()
+    val e = elements(0xFDFA)
+    assert_eq(u32(e.len()), max_expansion)
+    assert_eq(e.len(), 18)
+    assert(e[0] == element(0x2C1C, 0x20, 0x1A, false))
+    assert(e[3] == element(0x0209, 0x20, 0x1A, true))
+    assert(e[17] == element(0x2C66, 0x20, 0x1A, false))
+
+@test
+a_completely_ignorable_code_point_is_one_zero_element()
+    assert(elements(0x0000) == one(0u32))
+    assert_eq(trie_value(0x0000), UcolSingle)
+    assert(has_entry(0x0000))
+    assert(elements(0xE01EF) == one(0u32))
+
+@test
+a_contraction_starter_keeps_its_own_mapping()
+    assert(is_contraction_starter(0x4C))
+    assert((trie_value(0x4C) & UcolSingle) == 0)
+    assert(elements(0x4C) == one(element(0x25DB, 0x20, 0x08, false)))
+    assert(entry([0x4Cu32]).unwrap() == one(element(0x25DB, 0x20, 0x08, false)))
+    assert(node_elements(contraction_root(0x4C).unwrap()) == elements(0x4C))
+
+@test
+a_code_point_that_starts_no_contraction_has_no_root()
+    assert(!is_contraction_starter(0x61))
+    assert(contraction_root(0x61).is_none())
+    assert(!is_contraction_starter(0x4E00))
+    assert(contraction_root(0x4E00).is_none())
+    assert(contraction_root(0x10FFFF).is_none())
+
+@test
+a_two_code_point_contraction_is_found()
+    val want = two(element(0x25DB, 0x20, 0x08, false), element(0x0000, 0x11F, 0x02, false))
+    assert(node_elements(contraction([0x4Cu32, 0xB7]).unwrap()) == want)
+    assert(entry([0x4Cu32, 0xB7]).unwrap() == want)
+    val root = contraction_root(0x4C).unwrap()
+    assert(has_children(root))
+    assert_eq(contraction_child(root, 0xB7).unwrap(), contraction([0x4Cu32, 0xB7]).unwrap())
+
+@test
+a_thai_prevowel_contraction_is_found()
+    val n = contraction([0x0E40u32, 0x0E01]).unwrap()
+    assert(node_elements(n) == two(element(0x3815, 0x20, 0x02, false), element(0x384F, 0x20, 0x02, false)))
+
+@test
+a_three_code_point_contraction_passes_through_an_entry_of_its_own()
+    val mid = contraction([0x0FB2u32, 0x0F71]).unwrap()
+    assert(node_elements(mid) == two(element(0x3911, 0x20, 0x02, false), element(0x3927, 0x20, 0x02, false)))
+    val n = contraction([0x0FB2u32, 0x0F71, 0x0F80]).unwrap()
+    assert(node_elements(n) == one(element(0x392F, 0x20, 0x02, false)))
+    assert_eq(max_contraction, 3u32)
+
+@test
+a_sequence_that_is_no_contraction_is_not_found()
+    assert(contraction([0x4Cu32, 0x4C]).is_none())
+    assert(contraction([0x61u32, 0xB7]).is_none())
+    assert(entry([0x4Cu32, 0x4C]).is_none())
+    assert(entry([0x61u32, 0xB7]).is_none())
+
+@test
+an_empty_sequence_is_no_entry()
+    val none = buf[u32]()
+    assert(contraction(none.view()).is_none())
+    assert(entry(none.view()).is_none())
+
+@test
+a_contraction_one_code_point_too_long_is_not_found()
+    assert(contraction([0x0FB2u32, 0x0F71, 0x0F80, 0x0F80]).is_none())
+    assert(entry([0x0FB2u32, 0x0F71, 0x0F80, 0x0F80]).is_none())
+
+@test
+a_leaf_contraction_node_has_no_children()
+    val n = contraction([0x0FB2u32, 0x0F71, 0x0F80]).unwrap()
+    assert(!has_children(n))
+    assert(contraction_child(n, 0x0F80).is_none())
+
+@test
+a_code_point_with_no_entry_is_no_single_entry()
+    assert(!has_entry(0x4E00))
+    assert(elements(0x4E00).len() == 0)
+    assert(entry([0x4E00u32]).is_none())
+
+@test
+a_core_han_ideograph_takes_implicit_weights_from_fb40()
+    assert_eq(trie_value(0x4E00), 0u32)
+    val (p, q) = implicit_weights(0x4E00)
+    assert_eq(p, 0xFB40u32)
+    assert_eq(q, 0xCE00u32)
+    assert(implicit_elements(0x4E00) == two(element(0xFB40, 0x20, 0x02, false), element(0xCE00, 0, 0, false)))
+
+@test
+core_han_above_0x8000_takes_fb41()
+    val (p, q) = implicit_weights(0x8000)
+    assert_eq(p, 0xFB41u32)
+    assert_eq(q, 0x8000u32)
+    val (p2, q2) = implicit_weights(0x7FFF)
+    assert_eq(p2, 0xFB40u32)
+    assert_eq(q2, 0xFFFFu32)
+
+@test
+a_unified_compatibility_ideograph_is_core_han_and_its_entry_agrees()
+    // DUCET lists U+FA0E explicitly, with the weights its implicit range gives it.
+    val (p, q) = implicit_weights(0xFA0E)
+    assert_eq(p, 0xFB41u32)
+    assert_eq(q, 0xFA0Eu32)
+    assert(elements(0xFA0E) == two(element(p, 0x20, 0x02, false), element(q, 0x00, 0x00, false)))
+    assert(elements(0xFA0E) == implicit_elements(0xFA0E))
+
+@test
+a_compatibility_ideograph_with_a_decomposition_has_an_explicit_entry()
+    assert(elements(0xF900) == two(element(0xFB41, 0x20, 0x02, false), element(0x8C48, 0x00, 0x00, false)))
+
+@test
+other_han_takes_fb80_plus_its_plane_half()
+    val (p, q) = implicit_weights(0x3400)
+    assert_eq(p, 0xFB80u32)
+    assert_eq(q, 0xB400u32)
+    val (p2, _) = implicit_weights(0x20000)
+    assert_eq(p2, 0xFB84u32)
+    val (p3, _) = implicit_weights(0x30000)
+    assert_eq(p3, 0xFB86u32)
+
+@test
+siniform_scripts_count_from_their_block_origin()
+    val (p, q) = implicit_weights(0x17000)
+    assert_eq(p, 0xFB00u32)
+    assert_eq(q, 0x8000u32)
+    val (p2, q2) = implicit_weights(0x18D00)
+    assert_eq(p2, 0xFB00u32)
+    assert_eq(q2, (0x18D00u32 - 0x17000) | 0x8000)
+    val (p3, q3) = implicit_weights(0x1B170)
+    assert_eq(p3, 0xFB02u32)
+    assert_eq(q3, 0x8000u32)
+    val (p4, _) = implicit_weights(0x18B00)
+    assert_eq(p4, 0xFB03u32)
+
+@test
+an_unassigned_code_point_takes_the_unassigned_weights()
+    assert_eq(trie_value(0x0378), 0u32)
+    val (p, q) = implicit_weights(0x0378)
+    assert_eq(p, 0xFBC0u32)
+    assert_eq(q, 0x8378u32)
+    val (p2, q2) = implicit_weights(0x10FFFF)
+    assert_eq(p2, 0xFBC0u32 + 0x21)
+    assert_eq(q2, 0xFFFFu32)
+
+@test
+the_implicit_ranges_are_sorted_disjoint_and_split_at_0x8000_for_han()
+    assert(ucol_implicit_lo.len > 0)
+
+    for k in 0..<ucol_implicit_lo.len
+        assert(ucol_implicit_lo[k] <= ucol_implicit_hi[k])
+        if k > 0 then assert(ucol_implicit_hi[k - 1] < ucol_implicit_lo[k])
+        val p = u32(ucol_implicit_prim[k])
+        if p >= 0xFB40
+            assert_eq(u32(ucol_implicit_lo[k]) >> 15, u32(ucol_implicit_hi[k]) >> 15)
+            assert_eq(u32(ucol_implicit_origin[k]), u32(ucol_implicit_lo[k]) & ~0x7FFFu32)
+
+@test
+the_variable_boundary_is_the_first_and_last_variable_element()
+    assert_eq(variable_low, 0x0201u32)
+    assert_eq(variable_high, 0x221Fu32)
+    assert(elements(0x09) == one(element(0x0201, 0x20, 0x02, true)))
+    assert(elements(0xFFFC) == one(element(0x221F, 0x20, 0x02, true)))
+    assert(!is_variable(elements(0x61)[0]))
+
+@test
+the_noncharacters_and_replacement_character_have_their_special_primaries()
+    assert(elements(0xFFFE) == one(element(0x0200, 0x20, 0x02, false)))
+    assert(elements(0xFFFF) == one(element(0xFFFF, 0x20, 0x02, false)))
+    assert(elements(0xFFFD) == one(element(0xFFFD, 0x20, 0x02, false)))
+
+@test
+code_points_at_and_past_the_trie_limit_have_no_entry()
+    assert_eq(trie_value(UcolTrieLimit), 0u32)
+    assert_eq(trie_value(UcolTrieLimit - 1), 0u32)
+    assert_eq(trie_value(0x10FFFF), 0u32)
+    assert(!has_entry(0x10FFFF))
+    assert(elements(0x10FFFF).len() == 0)
+    assert_eq(usize(UcolTrieLimit >> 6), ucol_stage1.len)
+
+@test
+hangul_syllables_have_no_entry_and_jamo_do()
+    assert_eq(trie_value(0xAC00), 0u32)
+    assert_eq(trie_value(0xD7A3), 0u32)
+    assert(!has_entry(0xAC00))
+    assert_eq(elements(0x1100).len(), 1)
+
+@test
+every_contraction_node_is_well_formed()
+    for n in 0..<ucol_ctr_cp.len
+        val kids = u32(ucol_ctr_kids[n])
+        val first = usize(kids >> 8)
+        val count = usize(kids & 0xFF)
+        assert(kids == 0 || count > 0)
+        assert(first + count <= ucol_ctr_cp.len)
+        for k in first + 1..<first + count
+            assert(ucol_ctr_cp[k - 1] < ucol_ctr_cp[k])
+        val list = u32(ucol_ctr_ces[n])
+        assert(usize(list >> 6) + usize(list & 63) <= ucol_ces.len)
+        assert(u32(list & 63) <= max_expansion)
+
+/** Every entry of the vendored `allkeys.txt`, read back through the lookups. */
+@test
+every_allkeys_entry_reads_back_from_the_tables()
+    val text = from_utf8(embed("../../../../tests/data/collation/allkeys.txt")).unwrap()
+    var singles = 0
+    var contractions = 0
+
+    for whole in text.lines()
+        val line = whole.index_of("#") match
+            Some(k) -> whole[0..<k]
+            None -> whole
+
+        if line.trim().len == 0 || line.starts_with("@") then continue
+
+        val f = line.split(";")
+        val cps = buf[u32]()
+
+        for part in f[0].fields() do cps.push(hexv(part))
+
+        val want = buf[u32]()
+
+        for piece in f[1].split("]")
+            val p = piece.trim()
+            if p.len == 0 then continue
+            val w = p[2..<p.len].split(".")
+            want.push(element(hexv(w[0]), hexv(w[1]), hexv(w[2]), p.bytes[1] == u8('*')))
+
+        assert(entry(cps.view()).unwrap() == want, line)
+
+        if cps.len() == 1
+            assert(elements(cps[0]) == want, line)
+            singles += 1
+        else
+            val n = contraction(cps.view())
+            assert(n.is_some(), line)
+            assert(node_elements(n.unwrap()) == want, line)
+            contractions += 1
+
+    assert_eq(singles + contractions, 40467)
+    assert_eq(contractions, 974)

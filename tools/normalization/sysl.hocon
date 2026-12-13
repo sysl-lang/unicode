@@ -1,0 +1,15 @@
+// Writes `sh/sysl/unicode/normalization/data/data.sysl`, the normalization tables
+// `sh.sysl.unicode.normalization` reads, from the Unicode Character Database files of the pinned
+// Unicode version. The command is in the generated file's header and the README.
+package {
+  name    = "normalization-tools"
+  version = "0.1.0"
+  sysl    = "0.20.0"
+}
+
+requires {
+  os    = true
+  heap  = true
+  posix = true
+  libc  = true
+}
