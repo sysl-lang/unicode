@@ -2,16 +2,184 @@ module sh.sysl.unicode.collation
 
 import sysl.buf.{Buf, buf}
 import sh.sysl.unicode.collation.data.*
+import sh.sysl.unicode.collation.cldr.*
 
-// The Unicode Collation Algorithm's root tables (UTS #10, the DUCET), read through the generated
-// arrays of `sh.sysl.unicode.collation.data`: a code point's collation elements, the contraction
-// trie, and the implicit weights of code points with no entry.
+// The Unicode Collation Algorithm's root tables, read through the generated arrays of
+// `sh.sysl.unicode.collation.data` (the DUCET of UTS #10) and `sh.sysl.unicode.collation.cldr`
+// (the CLDR root collation of UTS #35 Part 5): a code point's collation elements, the contraction
+// trie, the implicit weights of code points with no entry, and the decimal digits.
 //
 // A collation element is a `u32` packed as primary << 15 | secondary << 6 | tertiary << 1 |
 // variable; `element`, `primary`, `secondary`, `tertiary` and `is_variable` build and read one.
+//
+// The free functions below (`elements`, `entry`, `implicit_weights`, …) read the DUCET; the same
+// lookups on either root are the methods of `RootTables`, from `root_tables`.
+
+/** Which root collation the weights come from. `Ducet` is UTS #10's table, the one its conformance
+ * files test; `Cldr` is the CLDR root, which ICU and every CLDR locale build on. The two differ in
+ * which symbols are variable (CLDR's are punctuation and spaces only) and in U+FFFE and U+FFFF.
+ */
+enum Root
+    Ducet
+    Cldr
+
+/** One root's tables: the version, the trie and its bounds, the contraction trie, the implicit
+ * ranges and the decimal digits, as views of the generated arrays.
+ */
+struct RootTables
+    version: string
+    trie_limit: u32
+    variable_low: u32
+    variable_high: u32
+    max_expansion: u32
+    max_contraction: u32
+    private stage1: []const u16
+    private stage2: []const u32
+    private ces: []const u32
+    private ctr_cp: []const u32
+    private ctr_ces: []const u32
+    private ctr_kids: []const u32
+    private implicit_lo: []const u32
+    private implicit_hi: []const u32
+    private implicit_prim: []const u32
+    private implicit_origin: []const u32
+    private digit_lo: []const u32
+    private digit_hi: []const u32
+    private digit_first: []const u8
+
+    /** A code point's trie value, encoded as the data module's header says; 0 for no entry. */
+    private[collation] trie_value(self, cp: u32) -> u32 =
+        if cp >= self.trie_limit then 0u32 else self.stage2[usize(self.stage1[usize(cp >> 6)]) * 64 + usize(cp & 63)]
+
+    /** The elements of an `offset << 6 | count` list in the element array. */
+    private packed_list(self, packed: u32) -> Buf[u32]
+        val out = buf[u32]()
+        val at = usize(packed >> 6)
+
+        for k in 0..<usize(packed & 63) do out.push(self.ces[at + k])
+
+        out
+
+    /** Whether the root has an entry for the code point alone. */
+    has_entry(self, cp: u32) -> bool = self.trie_value(cp) != 0
+
+    /** The elements the code point alone maps to; empty when it has no entry. */
+    elements(self, cp: u32) -> Buf[u32]
+        val v = self.trie_value(cp)
+
+        if v == 0 then return buf[u32]()
+
+        if (v & UcolSingle) != 0
+            val out = buf[u32]()
+            out.push(v & 0x7FFFFFFF)
+            return out
+
+        if (v & UcolContraction) != 0 then return self.packed_list(self.ctr_ces[usize(v & 0x3FFFFFFF)])
+
+        val out = buf[u32]()
+        val at = usize(v & 0xFFFFFF)
+
+        for k in 0..<usize((v >> 24) & 63) do out.push(self.ces[at + k])
+
+        out
+
+    /** Whether some contraction starts with the code point. */
+    is_contraction_starter(self, cp: u32) -> bool
+        val v = self.trie_value(cp)
+        (v & UcolSingle) == 0 && (v & UcolContraction) != 0
+
+    /** The contraction trie's root node for a starter, or None. */
+    contraction_root(self, cp: u32) -> Option[u32]
+        if !self.is_contraction_starter(cp) then return None
+
+        Some(self.trie_value(cp) & 0x3FFFFFFF)
+
+    /** The child of contraction node `node` reached by `cp`, or None. */
+    contraction_child(self, node: u32, cp: u32) -> Option[u32]
+        val kids = self.ctr_kids[usize(node)]
+        val first = kids >> 8
+
+        for k in first..<first + (kids & 0xFF)
+            if self.ctr_cp[usize(k)] == cp then return Some(k)
+
+        None
+
+    /** Whether contraction node `node` has any children. */
+    has_children(self, node: u32) -> bool = self.ctr_kids[usize(node)] != 0
+
+    /** The elements of contraction node `node`; empty when its prefix is not an entry of its own. */
+    node_elements(self, node: u32) -> Buf[u32] = self.packed_list(self.ctr_ces[usize(node)])
+
+    /** The contraction node the whole of `cps` leads to, or None. */
+    contraction(self, cps: []const u32) -> Option[u32]
+        if cps.len == 0 then return None
+
+        var node = self.contraction_root(cps[0])?
+
+        for k in 1..<cps.len do node = self.contraction_child(node, cps[k])?
+
+        Some(node)
+
+    /** The elements the root gives the sequence `cps` as one entry, or None. */
+    entry(self, cps: []const u32) -> Option[Buf[u32]]
+        if cps.len == 1
+            return if self.has_entry(cps[0]) then Some(self.elements(cps[0])) else None
+
+        val list = self.node_elements(self.contraction(cps)?)
+
+        if list.len() == 0 then None else Some(list)
+
+    /** The implicit primaries (P, Q) of UTS #10 §10.1 for a code point with no entry. */
+    implicit_weights(self, cp: u32) -> (u32, u32)
+        for k in 0..<self.implicit_lo.len
+            if cp >= self.implicit_lo[k] && cp <= self.implicit_hi[k]
+                return (self.implicit_prim[k], (cp - self.implicit_origin[k]) | 0x8000)
+
+        (UcolUnassignedBase + (cp >> 15), (cp & 0x7FFF) | 0x8000)
+
+    /** The two packed implicit elements of a code point with no entry. */
+    implicit_elements(self, cp: u32) -> Buf[u32]
+        val (p, q) = self.implicit_weights(cp)
+        val out = buf[u32]()
+        out.push(element(p, 0x20, 0x02, false))
+        out.push(element(q, 0, 0, false))
+        out
+
+    /** The value of a decimal digit (General Category Nd), or -1 for any other code point. */
+    digit_value(self, cp: u32) -> int
+        var lo = 0usize
+        var hi = self.digit_lo.len
+
+        while lo < hi
+            val mid = (lo + hi) / 2
+
+            if cp < self.digit_lo[mid]
+                hi = mid
+            elif cp > self.digit_hi[mid]
+                lo = mid + 1
+            else
+                return int(self.digit_first[mid]) + int(cp - self.digit_lo[mid])
+
+        -1
+
+private val ducet_tables = RootTables(ucol_version, UcolTrieLimit, UcolVariableLow, UcolVariableHigh,
+    UcolMaxExpansion, UcolMaxContraction, ucol_stage1[..], ucol_stage2[..], ucol_ces[..], ucol_ctr_cp[..],
+    ucol_ctr_ces[..], ucol_ctr_kids[..], ucol_implicit_lo[..], ucol_implicit_hi[..], ucol_implicit_prim[..],
+    ucol_implicit_origin[..], ucol_digit_lo[..], ucol_digit_hi[..], ucol_digit_value[..])
+
+private val cldr_tables = RootTables(ccol_version, CcolTrieLimit, CcolVariableLow, CcolVariableHigh,
+    CcolMaxExpansion, CcolMaxContraction, ccol_stage1[..], ccol_stage2[..], ccol_ces[..], ccol_ctr_cp[..],
+    ccol_ctr_ces[..], ccol_ctr_kids[..], ccol_implicit_lo[..], ccol_implicit_hi[..], ccol_implicit_prim[..],
+    ccol_implicit_origin[..], ccol_digit_lo[..], ccol_digit_hi[..], ccol_digit_value[..])
+
+/** The tables of a root collation. */
+root_tables(root: Root) -> RootTables = if root == Ducet then ducet_tables else cldr_tables
 
 /** The DUCET version the tables are generated from. */
 val ducet_version = ucol_version
+
+/** The CLDR root collation's UCA version (CLDR 49). */
+val cldr_root_version = ccol_version
 
 /** The lowest primary weight of a variable element. */
 val variable_low = UcolVariableLow
@@ -41,106 +209,47 @@ tertiary(ce: u32) -> u32 = (ce >> 1) & 0x1F
 /** Whether a packed element is variable (`*` in DUCET). */
 is_variable(ce: u32) -> bool = (ce & 1) != 0
 
-/** A code point's trie value, encoded as the data module's header says; 0 for no entry. */
-private[collation] trie_value(cp: u32) -> u32 =
-    if cp >= UcolTrieLimit then 0u32 else u32(ucol_stage2[usize(ucol_stage1[usize(cp >> 6)]) * 64 + usize(cp & 63)])
-
-/** The elements of an `offset << 6 | count` list in `ucol_ces`. */
-private packed_list(packed: u32) -> Buf[u32]
-    val out = buf[u32]()
-    val at = usize(packed >> 6)
-
-    for k in 0..<usize(packed & 63) do out.push(u32(ucol_ces[at + k]))
-
-    out
+/** A code point's DUCET trie value; 0 for no entry. */
+private[collation] trie_value(cp: u32) -> u32 = ducet_tables.trie_value(cp)
 
 /** Whether DUCET has an entry for the code point alone. A code point with none takes
  * `implicit_weights`; Hangul syllables have none and are decomposed first.
  */
-has_entry(cp: u32) -> bool = trie_value(cp) != 0
+has_entry(cp: u32) -> bool = ducet_tables.has_entry(cp)
 
-/** The elements the code point alone maps to; empty when it has no entry. */
-elements(cp: u32) -> Buf[u32]
-    val v = trie_value(cp)
+/** The DUCET elements the code point alone maps to; empty when it has no entry. */
+elements(cp: u32) -> Buf[u32] = ducet_tables.elements(cp)
 
-    if v == 0 then return buf[u32]()
+/** Whether some DUCET contraction starts with the code point. */
+is_contraction_starter(cp: u32) -> bool = ducet_tables.is_contraction_starter(cp)
 
-    if (v & UcolSingle) != 0
-        val out = buf[u32]()
-        out.push(v & 0x7FFFFFFF)
-        return out
+/** The DUCET contraction trie's root node for a starter, or None when no contraction starts with it. */
+contraction_root(cp: u32) -> Option[u32] = ducet_tables.contraction_root(cp)
 
-    if (v & UcolContraction) != 0 then return packed_list(u32(ucol_ctr_ces[usize(v & 0x3FFFFFFF)]))
+/** The child of DUCET contraction node `node` reached by `cp`, or None. */
+contraction_child(node: u32, cp: u32) -> Option[u32] = ducet_tables.contraction_child(node, cp)
 
-    val out = buf[u32]()
-    val at = usize(v & 0xFFFFFF)
+/** Whether DUCET contraction node `node` has any children. */
+has_children(node: u32) -> bool = ducet_tables.has_children(node)
 
-    for k in 0..<usize((v >> 24) & 63) do out.push(u32(ucol_ces[at + k]))
+/** The elements of DUCET contraction node `node`; empty when its prefix is not an entry of its own. */
+node_elements(node: u32) -> Buf[u32] = ducet_tables.node_elements(node)
 
-    out
-
-/** Whether some contraction starts with the code point. */
-is_contraction_starter(cp: u32) -> bool
-    val v = trie_value(cp)
-    (v & UcolSingle) == 0 && (v & UcolContraction) != 0
-
-/** The contraction trie's root node for a starter, or None when no contraction starts with it. */
-contraction_root(cp: u32) -> Option[u32]
-    if !is_contraction_starter(cp) then return None
-
-    Some(trie_value(cp) & 0x3FFFFFFF)
-
-/** The child of contraction node `node` reached by `cp`, or None. */
-contraction_child(node: u32, cp: u32) -> Option[u32]
-    val kids = u32(ucol_ctr_kids[usize(node)])
-    val first = kids >> 8
-
-    for k in first..<first + (kids & 0xFF)
-        if u32(ucol_ctr_cp[usize(k)]) == cp then return Some(k)
-
-    None
-
-/** Whether contraction node `node` has any children. */
-has_children(node: u32) -> bool = ucol_ctr_kids[usize(node)] != 0
-
-/** The elements of contraction node `node`; empty when its prefix is not an entry of its own. */
-node_elements(node: u32) -> Buf[u32] = packed_list(u32(ucol_ctr_ces[usize(node)]))
-
-/** The contraction node the whole of `cps` leads to, or None. One code point leads to its root. */
-contraction(cps: []const u32) -> Option[u32]
-    if cps.len == 0 then return None
-
-    var node = contraction_root(cps[0])?
-
-    for k in 1..<cps.len do node = contraction_child(node, cps[k])?
-
-    Some(node)
+/** The DUCET contraction node the whole of `cps` leads to, or None. One code point leads to its root. */
+contraction(cps: []const u32) -> Option[u32] = ducet_tables.contraction(cps)
 
 /** The elements DUCET gives the sequence `cps` as one entry: a single code point's mapping, or a
  * contraction's. None when the sequence is no entry.
  */
-entry(cps: []const u32) -> Option[Buf[u32]]
-    if cps.len == 1
-        return if has_entry(cps[0]) then Some(elements(cps[0])) else None
-
-    val list = node_elements(contraction(cps)?)
-
-    if list.len() == 0 then None else Some(list)
+entry(cps: []const u32) -> Option[Buf[u32]] = ducet_tables.entry(cps)
 
 /** The implicit primaries (P, Q) of UTS #10 §10.1 for a code point with no entry: its elements are
  * [.P.0020.0002][.Q.0000.0000].
  */
-implicit_weights(cp: u32) -> (u32, u32)
-    for k in 0..<ucol_implicit_lo.len
-        if cp >= u32(ucol_implicit_lo[k]) && cp <= u32(ucol_implicit_hi[k])
-            return (u32(ucol_implicit_prim[k]), (cp - u32(ucol_implicit_origin[k])) | 0x8000)
-
-    (UcolUnassignedBase + (cp >> 15), (cp & 0x7FFF) | 0x8000)
+implicit_weights(cp: u32) -> (u32, u32) = ducet_tables.implicit_weights(cp)
 
 /** The two packed implicit elements of a code point with no entry. */
-implicit_elements(cp: u32) -> Buf[u32]
-    val (p, q) = implicit_weights(cp)
-    val out = buf[u32]()
-    out.push(element(p, 0x20, 0x02, false))
-    out.push(element(q, 0, 0, false))
-    out
+implicit_elements(cp: u32) -> Buf[u32] = ducet_tables.implicit_elements(cp)
+
+/** The value of a decimal digit (General Category Nd), or -1. */
+digit_value(cp: u32) -> int = ducet_tables.digit_value(cp)

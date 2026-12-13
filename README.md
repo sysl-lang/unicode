@@ -4,10 +4,12 @@ Unicode algorithms and data for sysl, written in pure sysl. There is no C.
 
 - **Normalization (UAX #15) — complete.** NFC, NFD, NFKC and NFKD, the quick checks and
   `is_normalized`, conformant with the whole of `NormalizationTest.txt`.
-- **Collation (UTS #10) — the UCA over the DUCET root.** Sort keys and comparison at strengths 1–4,
-  with the four variable-weighting options, French secondaries, case level, case first and numeric
-  ordering, conformant with every line of `CollationTest_NON_IGNORABLE.txt` and
-  `CollationTest_SHIFTED.txt`. The DUCET tables and their lookups are public too.
+- **Collation (UTS #10) — the UCA over two roots, the DUCET and the CLDR root collation.** Sort
+  keys and comparison at strengths 1–4 and identical, with the four variable-weighting options,
+  French secondaries, case level, case first and numeric ordering, conformant with every line of
+  `CollationTest_NON_IGNORABLE.txt` and `CollationTest_SHIFTED.txt` over the DUCET and of CLDR's
+  `CollationTest_CLDR_NON_IGNORABLE.txt` and `CollationTest_CLDR_SHIFTED.txt` over the CLDR root.
+  Both roots' tables and their lookups are public too.
 
 *An independent sysl package for the Unicode Standard. It is not affiliated with or endorsed by
 Unicode, Inc.*
@@ -24,9 +26,10 @@ dependencies {
 |---|---|
 | Unicode Character Database | 18.0.0 |
 | UCA / DUCET (`allkeys.txt`) | 18.0.0 (UTS #10 revision 55) |
-| CLDR (for the planned root collation) | 49 |
+| CLDR root collation (`allkeys_CLDR.txt`) | CLDR 49, UCA 18.0.0 |
 
-`unicode_version` and `ducet_version` answer the versions the tables were generated from.
+`unicode_version`, `ducet_version` and `cldr_root_version` answer the versions the tables were
+generated from.
 
 ## Use
 
@@ -84,8 +87,10 @@ The algorithm, in the same module:
 
 | | |
 |---|---|
-| `CollationOptions{strength, alternate, backwards_secondary, case_level, case_first, numeric}` | `strength` 1–4; `alternate` is `Alternate.{NonIgnorable, Shifted, Blanked, ShiftTrimmed}`; the rest are BCP 47's `kb`, `kc`, `kf` (`CaseFirst.{Off, Upper, Lower}`) and `kn` |
-| `collation_options()` | UTS #10's defaults: strength 3, non-ignorable, every option off |
+| `CollationOptions{root, strength, alternate, backwards_secondary, case_level, case_first, numeric}` | `root` is `Root.{Ducet, Cldr}`; `strength` 1–4, or `Identical` (5); `alternate` is `Alternate.{NonIgnorable, Shifted, Blanked, ShiftTrimmed}`; the rest are BCP 47's `kb`, `kc`, `kf` (`CaseFirst.{Off, Upper, Lower}`) and `kn` |
+| `collation_options()`, `cldr_options()` | the defaults over the DUCET and over the CLDR root: strength 3, non-ignorable, every option off |
+| `root_tables(root) -> RootTables` | either root's lookups as methods: `elements`, `has_entry`, `entry`, `contraction_root`, `contraction_child`, `has_children`, `node_elements`, `contraction`, `implicit_weights`, `implicit_elements`, `digit_value`, and its `version`, `variable_low`, `variable_high` |
+| `digit_value(cp) -> int` | the value of a decimal digit (General Category Nd), or -1 |
 | `sort_key(s, options) -> Buf[u8]`, `sort_key_code_points(cps, options)` | the sort key; the code point form also takes lone surrogates, weighed as unassigned code points |
 | `compare(a, b, options) -> int`, `compare_code_points(a, b, options)` | -1, 0 or 1, found level by level and stopping at the first difference, without building keys; always the sign `compare_keys` gives the two keys |
 | `compare_keys(a, b) -> int` | `memcmp` order of two keys |
@@ -96,17 +101,21 @@ Contractions take the longest contiguous match, then unblocked non-starters (UTS
 
 ### The sort key
 
-A key is the weights of each level in turn — 1, 2, the case level (only with `case_level`), 3, then
-4 (only at strength 4 under `Shifted` or `ShiftTrimmed`) — each non-zero weight written as a 16-bit
+A key is the weights of each level in turn — 1, 2, the case level (only with `case_level`), 3, 4
+(only at strength 4 or more under `Shifted` or `ShiftTrimmed`), then the identical level (only at
+`Identical`: each NFD code point as the two units `(cp >> 15) + 1` and `(cp & 0x7FFF) | 0x8000`) —
+each non-zero weight written as a 16-bit
 big-endian unit, with the unit `0000` between levels. No weight is zero, so `memcmp` of two keys is
 the collation order, and a string sorts before any string it is a level-wise prefix of. At strengths
 3 and 4 the key is unit for unit the bracketed key the conformance files print.
 
 `case_level` writes one unit per primary element, 1 for lower or uncased and 2 for upper (swapped by
 `case_first = Upper`); `case_first` adds that rank above each tertiary weight (`rank << 5 |
-tertiary`). `numeric` replaces each run of decimal digits with an element carrying the primary of
-zero, one whose primary is the count of significant digits, and the significant digits; leading
-zeros are ignored.
+tertiary`). `numeric` replaces each run of decimal digits — General Category Nd in any script, as
+CLDR defines it; superscripts and circled digits are not digits — with an element carrying the
+primary of zero, one whose primary is the count of significant digits, and each significant digit as
+the primary of the ASCII digit of its value, all with the common secondary and tertiary weights:
+leading zeros and a digit's script make no difference below the identical level.
 
 **Stability.** A key depends on the options and on the pinned DUCET version above, nothing else. Keys
 are stable across releases of this package for as long as `ducet_version` is unchanged; a release that
@@ -115,12 +124,13 @@ rebuilt. Keys made with different options are not comparable with each other.
 
 ## Planned
 
-- **The CLDR root collation** (CLDR 49's `allkeys_CLDR.txt` and its root rules), which differs from
-  the DUCET in a few groups, then a **tailoring engine**: CLDR rule syntax (`&a < b <<< B`, resets,
-  expansions, prefixes) applied to the root by rewriting weights.
-- **Per-locale tailorings** from CLDR, and BCP 47 `-u-` keywords (`co`, `ks`, `ka`, `kb`, `kc`,
-  `kf`, `kn`, `kr`) parsed into `CollationOptions`. Script reordering (`kr`) and the identical level
-  (`ks-identic`) are not yet in `CollationOptions`.
+- **A tailoring engine** over the CLDR root: LDML rule syntax (UTS #35 Part 5 — resets, the
+  relations and their starred forms, `[before n]`, expansions, contexts, `[import]` and the
+  settings), with a typed error carrying a reason and an offset.
+- **Per-locale tailorings** from CLDR, and a `collator(locale)` entry point reading BCP 47 `-u-`
+  keywords (`co`, `ks`, `ka`, `kb`, `kc`, `kf`, `kn`, `kr`, `kv`).
+- **Script reordering** (`kr`), and **case bits exactly as CLDR's FractionalUCA assigns them** for
+  `kc` and `kf` (today the case rank comes from each element's UCA tertiary weight).
 
 ## Regenerating the tables for a new Unicode version
 
@@ -135,28 +145,42 @@ cp <allkeys.txt> tests/data/collation/allkeys.txt
 sysl run tools/collation -- tests/data/collation/allkeys.txt <ucd dir> sh/sysl/unicode/collation/data/data.sysl
 ```
 
+The CLDR root comes from the matching CLDR release's `common/uca/allkeys_CLDR.txt`
+(`https://github.com/unicode-org/cldr/tree/release-<n>/common/uca`), which has no
+`@implicitweights` lines of its own and takes the DUCET's:
+
+```
+cp <allkeys_CLDR.txt> tests/data/cldr/allkeys_CLDR.txt
+sysl run tools/collation -- tests/data/cldr/allkeys_CLDR.txt <ucd dir> sh/sysl/unicode/collation/cldr/cldr.sysl cldr tests/data/collation/allkeys.txt
+```
+
 Then replace the vendored test data (`tests/data/normalization/NormalizationTest.txt` from `ucd/`,
-`tests/data/collation/CollationTest_*.txt` from `uca/`), update the version assertions and the
-entry counts in the tests, and run `sysl test .`.
+`tests/data/collation/CollationTest_*.txt` from `uca/`, `tests/data/cldr/CollationTest_CLDR_*.txt`
+from CLDR's `common/uca/`), update the version assertions and the entry counts in the tests, and run
+`sysl test .`.
 
 ## Tests
 
-`sysl test .` runs 84 tests: 35 for normalization — every line of the vendored
+`sysl test .` runs 95 tests: 35 for normalization — every line of the vendored
 `NormalizationTest.txt` (18.0.0) with all of its invariants and every unlisted code point, random text
 checked against a reference canonical ordering, the quick check against full normalization, Hangul,
 composition exclusions, the surrogate and table boundaries, and each malformed-UTF-8 case — 32 for
 the collation tables — every one of the 40,467 entries of the vendored `allkeys.txt` (974
 contractions) read back through the lookups, the trie's structure, implicit weights for each kind of
-range, and the variable boundary — and 17 for the algorithm: all 212,066 lines of each conformance
-file (each key equal to the printed key, keys non-decreasing, `compare` agreeing), every NFD
+range, and the variable boundary — and 28 for the algorithm: all 212,066 lines of each DUCET
+conformance file and all 210,186 lines of each CLDR root conformance file (each key equal to the
+printed key, keys non-decreasing, `compare` agreeing), the CLDR root's non-variable symbols and its
+U+FFFE and U+FFFF, numeric ordering over Nd digits of every script (and not over superscripts),
+the identical level and its key, every NFD
 contraction weighed as its entry, contiguous, discontiguous and blocked contractions, Hangul,
 implicit weights at the range edges, each strength, alternate and option, and 3,000 random pairs over
-an adversarial alphabet with the incremental comparison checked against the keys under five option
-sets. The suite also passes under AddressSanitizer
+an adversarial alphabet with the incremental comparison checked against the keys under six option
+sets, one of them the CLDR root at the identical level. The suite also passes under AddressSanitizer
 (`SYSL_EXTRA_CFLAGS="-fsanitize=address -g" sysl test .`, `instrumented: address (1 binary)`).
 
 ## Licence
 
 The code is ISC — see [LICENSE](LICENSE). The Unicode data (the generated tables and the files in
-`tests/data/`) is Copyright © 1991-2026 Unicode, Inc., used under the Unicode License v3 — see
+`tests/data/`, the CLDR 49 files among them) is Copyright © 1991-2026 Unicode, Inc., used under the
+Unicode License v3 — see
 [LICENSE-UNICODE](LICENSE-UNICODE); each `tests/data/` directory carries a copy.

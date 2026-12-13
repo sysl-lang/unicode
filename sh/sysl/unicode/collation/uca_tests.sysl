@@ -86,6 +86,28 @@ every_shifted_conformance_line_passes()
     assert_eq(lines, 212066)
     assert_eq(passed, lines)
 
+private cldr_at(strength: u8, alternate: Alternate) -> CollationOptions
+    var o = cldr_options()
+    o.strength = strength
+    o.alternate = alternate
+    o
+
+@test
+every_cldr_non_ignorable_conformance_line_passes()
+    val text = from_utf8(embed("../../../../tests/data/cldr/CollationTest_CLDR_NON_IGNORABLE.txt")).unwrap()
+    val (lines, passed) = run_conformance(text, cldr_at(3, NonIgnorable))
+    println("CollationTest_CLDR_NON_IGNORABLE:", passed, "of", lines)
+    assert_eq(lines, 210186)
+    assert_eq(passed, lines)
+
+@test
+every_cldr_shifted_conformance_line_passes()
+    val text = from_utf8(embed("../../../../tests/data/cldr/CollationTest_CLDR_SHIFTED.txt")).unwrap()
+    val (lines, passed) = run_conformance(text, cldr_at(4, Shifted))
+    println("CollationTest_CLDR_SHIFTED:", passed, "of", lines)
+    assert_eq(lines, 210186)
+    assert_eq(passed, lines)
+
 /** The README's collation examples, as written there. */
 @test
 the_readme_collation_examples_hold()
@@ -299,6 +321,108 @@ numeric_runs_compare_by_value()
     orders("\u{661}\u{660}", "9", kn, 1)
     orders("x100", "x99", kn, 1)
 
+@test
+numeric_ordering_takes_decimal_digits_only()
+    var kn = at(3)
+    kn.numeric = true
+    // Superscript two and the circled digit are No, not Nd: they sort as symbols, not numbers.
+    orders("\u{B2}", "10", kn, compare("\u{B2}", "10", at(3)))
+    orders("\u{2461}", "10", kn, compare("\u{2461}", "10", at(3)))
+    assert_eq(digit_value(0xB2), -1)
+    assert_eq(digit_value(0x2461), -1)
+    assert_eq(digit_value(0x39), 9)
+    assert_eq(digit_value(0x1D7CE), 0)
+    assert_eq(digit_value(0x1D7FF), 9)
+    assert_eq(digit_value(0x2F), -1)
+    assert_eq(digit_value(0x3A), -1)
+
+@test
+numeric_ordering_ignores_a_digits_script_and_leading_zeros()
+    var kn = at(3)
+    kn.numeric = true
+    orders("\u{661}\u{662}", "12", kn, 0)
+    orders("\u{FF11}\u{FF12}", "12", kn, 0)
+    orders("0012", "12", kn, 0)
+    orders("000", "0", kn, 0)
+    orders("12", "12.5", kn, -1)
+    kn.strength = Identical
+    orders("\u{661}\u{662}", "12", kn, 1)
+    orders("012", "12", kn, -1)
+
+@test
+numeric_ordering_holds_on_the_cldr_root()
+    var kn = cldr_options()
+    kn.numeric = true
+    orders("a2", "a10", kn, -1)
+    orders("file9.txt", "file10.txt", kn, -1)
+    orders("\u{967}\u{966}", "9", kn, 1)
+
+@test
+a_very_long_digit_run_compares_by_length_first()
+    var kn = at(3)
+    kn.numeric = true
+    var long = ""
+    for _ in 0..<300 do long = long + "9"
+    orders(long, "1" + long, kn, -1)
+    orders("0" + long, long, kn, 0)
+
+@test
+the_identical_level_breaks_ties_by_code_point()
+    var id = at(3)
+    id.strength = Identical
+    // U+212B ANGSTROM SIGN is canonically U+00C5: equal even at the identical level.
+    orders("\u{212B}", "\u{C5}", id, 0)
+    // Full-width and ordinary a differ at level 3; a tertiary tie below it falls to code points.
+    var sh = shifted(4)
+    sh.strength = Identical
+    orders("a b", "a\u{A0}b", sh, -1)
+    orders("a b", "a\u{A0}b", shifted(4), 0)
+    orders("", "", id, 0)
+    orders("", "\u{0}", id, -1)
+
+@test
+the_identical_level_key_ends_with_the_code_points()
+    var id = at(1)
+    id.strength = Identical
+    // Every level up to 3, then U+0061 as (0 + 1, 0x61 | 0x8000).
+    val u = units("a", id)
+    assert_eq(u[u.len() - 2], 1u32)
+    assert_eq(u[u.len() - 1], 0x8061u32)
+    val v = units("\u{10FFFF}", id)
+    assert_eq(v[v.len() - 2], 0x22u32)
+    assert_eq(v[v.len() - 1], 0xFFFFu32)
+
+@test
+the_cldr_root_keeps_symbols_non_variable()
+    var sh = cldr_options()
+    sh.alternate = Shifted
+    // "+" is a symbol: variable in the DUCET, a letter-like primary in the CLDR root.
+    orders("a+b", "ab", shifted(3), 0)
+    // Its primary lies below every letter's, so "a+b" sorts before "ab" at level 1.
+    orders("a+b", "ab", sh, -1)
+    // Punctuation stays variable in both.
+    orders("a-b", "ab", sh, 0)
+    assert(root_tables(Cldr).variable_high < root_tables(Ducet).variable_high)
+    assert_eq(cldr_root_version, "18.0.0")
+
+@test
+the_cldr_root_gives_u_fffe_and_u_ffff_their_special_primaries()
+    val t = root_tables(Cldr)
+    assert_eq(primary(t.elements(0xFFFE)[0]), 0x0200u32)
+    assert_eq(primary(t.elements(0xFFFF)[0]), 0xFFFFu32)
+    // U+FFFE sorts below every other primary; U+FFFF above every other.
+    orders("\u{FFFE}", "\u{9}", cldr_options(), -1)
+    orders("\u{FFFF}", "\u{10FFFD}", cldr_options(), 1)
+
+@test
+both_roots_agree_on_letters_and_contractions()
+    val d = root_tables(Ducet)
+    val c = root_tables(Cldr)
+    for cp in [0x61u32, 0x41, 0xE9, 0x438, 0x4E00, 0xAC00, 0x1161]
+        assert(d.elements(cp) == c.elements(cp))
+    assert(d.implicit_weights(0x17000) == c.implicit_weights(0x17000))
+    assert(d.entry(code_points("\u{4C}\u{B7}").view()) == c.entry(code_points("\u{4C}\u{B7}").view()))
+
 /** One xorshift step: a tiny generator, the same sequence on every run. */
 private step(x0: u64) -> u64
     var x = x0
@@ -329,6 +453,11 @@ incremental_comparison_agrees_with_sort_keys_on_adversarial_text()
     var c = at(2)
     c.alternate = Blanked
     optsets.push(c)
+    var d = cldr_options()
+    d.alternate = Shifted
+    d.strength = Identical
+    d.numeric = true
+    optsets.push(d)
 
     var seed = 12345u64
     var equal = 0

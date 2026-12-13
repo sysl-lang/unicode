@@ -31,15 +31,20 @@ enum CaseFirst
 
 /** The settings of one collation.
  *
- * - `strength`: the levels compared, 1 (base letters) to 4 (variable elements under `Shifted`).
+ * - `root`: the root table the weights come from, `Root.Ducet` or `Root.Cldr`.
+ * - `strength`: the levels compared, 1 (base letters) to 4 (variable elements under `Shifted`),
+ *   or 5, `Identical`: every level, then the NFD code points as a last tie-break.
  * - `alternate`: variable weighting, `Alternate`.
  * - `backwards_secondary` (`kb`): level 2 compared from the end of the string, as French does.
  * - `case_level` (`kc`): a level between 2 and 3 holding only the case of each primary element,
  *   1 for lower or uncased, 2 for upper (reversed by `case_first == Upper`).
  * - `case_first` (`kf`): the case rank placed above each tertiary weight.
- * - `numeric` (`kn`): runs of decimal digits compare by numeric value; leading zeros are ignored.
+ * - `numeric` (`kn`): runs of decimal digits (General Category Nd, any script) compare by numeric
+ *   value, as CLDR and ICU do: a digit's script and leading zeros make no difference below the
+ *   identical level.
  */
 struct CollationOptions
+    root: Root
     strength: u8
     alternate: Alternate
     backwards_secondary: bool
@@ -47,8 +52,14 @@ struct CollationOptions
     case_first: CaseFirst
     numeric: bool
 
-/** UTS #10's defaults: tertiary strength, non-ignorable, no options. */
-collation_options() -> CollationOptions = CollationOptions(3, NonIgnorable, false, false, Off, false)
+/** The strength that compares every level and then the code points. */
+const Identical: u8 = 5
+
+/** UTS #10's defaults over the DUCET: tertiary strength, non-ignorable, no options. */
+collation_options() -> CollationOptions = CollationOptions(Ducet, 3, NonIgnorable, false, false, Off, false)
+
+/** The CLDR root collation's defaults: tertiary strength, non-ignorable, no options. */
+cldr_options() -> CollationOptions = CollationOptions(Cldr, 3, NonIgnorable, false, false, Off, false)
 
 /** The DUCET tertiary weights of upper-case forms (UTS #10 Table 17's upper-case rows). */
 private is_upper_tertiary(t: u32) -> bool = t match
@@ -60,12 +71,14 @@ private case_rank(t: u32, first: CaseFirst) -> u64
     val upper = is_upper_tertiary(t)
     if first == Upper then (if upper then 1 else 2) else (if upper then 2 else 1)
 
-/** The elements of a code point standing alone: its DUCET entry, or its implicit weights. */
-private push_single(cp: u32, out: Buf[u32])
-    val e = elements(cp)
-    if e.len() > 0 then out.extend(e.view()) else out.extend(implicit_elements(cp).view())
+/** The elements of a code point standing alone: its root entry, or its implicit weights. */
+private push_single(t: RootTables, cp: u32, out: Buf[u32])
+    val e = t.elements(cp)
+    if e.len() > 0 then out.extend(e.view()) else out.extend(t.implicit_elements(cp).view())
 
-/** The level codes an options value compares, in key order; 5 is the case level. */
+/** The level codes an options value compares, in key order; 5 is the case level, 6 the identical
+ * level.
+ */
 private levels(opts: CollationOptions) -> Buf[u8]
     val lv = buf[u8]()
     lv.push(1)
@@ -73,7 +86,15 @@ private levels(opts: CollationOptions) -> Buf[u8]
     if opts.case_level then lv.push(5)
     if opts.strength >= 3 then lv.push(3)
     if opts.strength >= 4 && (opts.alternate == Shifted || opts.alternate == ShiftTrimmed) then lv.push(4)
+    if opts.strength >= Identical then lv.push(6)
     lv
+
+/** The identical level's two units for one NFD code point: `(cp >> 15) + 1` and
+ * `(cp & 0x7FFF) | 0x8000`, both non-zero and in code point order.
+ */
+private identical_units(out: Buf[u32], cp: u32)
+    out.push((cp >> 15) + 1)
+    out.push((cp & 0x7FFF) | 0x8000)
 
 /** One level's weight of a weighed element: `w1 | w2 << 16 | w3 << 32 | wc << 40 | w4 << 48`. */
 private level_of(w: u64, level: u8) -> u32 = level match
@@ -93,6 +114,7 @@ private struct CeCursor
     next_pending: usize
     after_variable: bool
     opts: CollationOptions
+    tables: RootTables
 
     /** The next weighed element with any non-zero weight, or 0 at the end. */
     next(*self) -> u64
@@ -128,7 +150,7 @@ private struct CeCursor
         // quaternary, as the conformance files weigh it; the continuation element of an implicit
         // pair, with no tertiary weight, has none.
         val shifting = alt == Shifted || alt == ShiftTrimmed
-        val q = if !shifting || t == 0 then 0u64 else if p != 0 && p < variable_low then 1 else 0xFFFF
+        val q = if !shifting || t == 0 then 0u64 else if p != 0 && p < self.tables.variable_low then 1 else 0xFFFF
         var w3 = u64(t)
 
         if t != 0 && self.opts.case_first != Off then w3 |= case_rank(t, self.opts.case_first) << 5
@@ -148,38 +170,39 @@ private struct CeCursor
 
         val cp = self.text[self.at]
 
-        if self.opts.numeric && digit_value(cp) >= 0
+        if self.opts.numeric && self.tables.digit_value(cp) >= 0
             self.numeric_run()
             return true
 
-        contraction_root(cp) match
+        self.tables.contraction_root(cp) match
             Some(root) -> self.contract(cp, root)
             None ->
-                push_single(cp, self.pending)
+                push_single(self.tables, cp, self.pending)
                 self.at += 1
 
         true
 
     /** S2.1: the longest contiguous contraction from `cp`, extended by unblocked non-starters. */
     private contract(*self, cp: u32, root: u32)
+        val t = self.tables
         var node = root
         var best = root
-        var have = node_elements(root).len() > 0
+        var have = t.node_elements(root).len() > 0
         var best_end = self.at + 1
         var j = self.at + 1
 
-        while j < self.text.len() && has_children(node)
-            val next = contraction_child(node, self.text[j])
+        while j < self.text.len() && t.has_children(node)
+            val next = t.contraction_child(node, self.text[j])
             if next.is_none() then break
             node = next.unwrap()
             j += 1
-            if node_elements(node).len() > 0
+            if t.node_elements(node).len() > 0
                 best = node
                 best_end = j
                 have = true
 
         if !have
-            push_single(cp, self.pending)
+            push_single(t, cp, self.pending)
             self.at += 1
             return
 
@@ -187,13 +210,13 @@ private struct CeCursor
         var skipped = false
         var last_skipped = 0u8
 
-        while k < self.text.len() && has_children(best)
+        while k < self.text.len() && t.has_children(best)
             val c = combining_class(self.text[k])
             if c == 0 then break
 
             if !skipped || last_skipped < c
-                val m = contraction_child(best, self.text[k])
-                if m.is_some() && node_elements(m.unwrap()).len() > 0
+                val m = t.contraction_child(best, self.text[k])
+                if m.is_some() && t.node_elements(m.unwrap()).len() > 0
                     best = m.unwrap()
                     self.text.remove(k)
                     continue
@@ -202,50 +225,37 @@ private struct CeCursor
             last_skipped = c
             k += 1
 
-        self.pending.extend(node_elements(best).view())
+        self.pending.extend(t.node_elements(best).view())
         self.at = best_end
 
-    /** A run of decimal digits as one numeric value: a marker element with the primary of zero,
-     * one whose primary is the count of significant digits, then the significant digits.
+    /** A run of decimal digits (General Category Nd) as one numeric value: an element with the
+     * primary of the digit zero, one whose primary is the count of significant digits, then each
+     * significant digit as the primary of the ASCII digit of its value. Every element carries the
+     * common secondary and tertiary weights, so the digits' script and leading zeros make no
+     * difference, as in CLDR's numeric ordering.
      */
     private numeric_run(*self)
+        val t = self.tables
         var end = self.at
-        while end < self.text.len() && digit_value(self.text[end]) >= 0 do end += 1
+        while end < self.text.len() && t.digit_value(self.text[end]) >= 0 do end += 1
 
         var lead = self.at
-        while lead + 1 < end && digit_value(self.text[lead]) == 0 do lead += 1
+        while lead + 1 < end && t.digit_value(self.text[lead]) == 0 do lead += 1
 
-        val first = elements(self.text[self.at])[0]
         val count = end - lead
-        val zero = primary(elements(0x30)[0])
+        val zero = primary(t.elements(0x30)[0])
 
-        self.pending.push(element(zero, secondary(first), tertiary(first), false))
-        self.pending.push(element(if count > 0xFFFE then 0xFFFE else u32(count), 0, 0, false))
+        self.pending.push(element(zero, 0x20, 0x02, false))
+        self.pending.push(element(if count > 0xFFFE then 0xFFFE else u32(count), 0x20, 0x02, false))
 
-        for k in lead..<end
-            val e = elements(self.text[k])[0]
-            self.pending.push(element(primary(e), secondary(e), tertiary(e), false))
+        for k in lead..<end do self.pending.push(element(zero + u32(t.digit_value(self.text[k])), 0x20, 0x02, false))
 
         self.at = end
-
-/** The decimal digit value of a code point whose only element carries the primary of an ASCII
- * digit (DUCET gives every script's digits those primaries), or -1.
- */
-private digit_value(cp: u32) -> int
-    if is_contraction_starter(cp) then return -1
-
-    val e = elements(cp)
-    if e.len() != 1 then return -1
-
-    val p = primary(e[0])
-    val zero = primary(elements(0x30)[0])
-
-    if p >= zero && p <= zero + 9 then int(p - zero) else -1
 
 private cursor(nfd: Buf[u32], opts: CollationOptions) -> CeCursor
     val text = buf[u32]()
     text.extend(nfd.view())
-    CeCursor(text, 0, buf[u32](), 0, false, opts)
+    CeCursor(text, 0, buf[u32](), 0, false, opts, root_tables(opts.root))
 
 /** One level's non-zero weights of a whole NFD sequence, reversed for a backwards level 2 and
  * trimmed of trailing 0xFFFF for a shift-trimmed level 4.
@@ -289,7 +299,13 @@ sort_key_code_points(cps: []const u32, opts: CollationOptions) -> Buf[u8]
 
     for i in 0..<lv.len()
         if i > 0 then push_unit(out, 0)
-        for v in level_weights(nfd, lv[i], opts) do push_unit(out, v)
+
+        if lv[i] == 6
+            val units = buf[u32]()
+            for cp in nfd do identical_units(units, cp)
+            for v in units do push_unit(out, v)
+        else
+            for v in level_weights(nfd, lv[i], opts) do push_unit(out, v)
 
     out
 
@@ -353,7 +369,9 @@ compare_code_points(a: []const u32, b: []const u32, opts: CollationOptions) -> i
     val nb = nfd_code_points(b)
 
     for l in levels(opts)
-        val whole = (l == 2 && opts.backwards_secondary) || (l == 4 && opts.alternate == ShiftTrimmed)
+        if l == 6 then return compare_lists(na, nb)
+
+        val whole =(l == 2 && opts.backwards_secondary) || (l == 4 && opts.alternate == ShiftTrimmed)
         val c = if whole then compare_lists(level_weights(na, l, opts), level_weights(nb, l, opts)) else compare_level(na, nb, l, opts)
         if c != 0 then return c
 

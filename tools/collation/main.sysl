@@ -55,6 +55,7 @@ struct Ucd
     assigned: Buf[bool]
     unified: Buf[bool]
     core_block: Buf[bool]
+    digit: Buf[i32]
 
 /** The contraction trie as built: one node per contraction prefix, children as sibling lists. */
 struct Trie
@@ -63,21 +64,54 @@ struct Trie
     first: Buf[u32]
     next: Buf[u32]
 
+/** What one run writes: the module's name, the prefix of its declarations (`ucol` gives `ucol_ces`
+ * and `UcolTrieLimit`), and the name of the source table in its header.
+ */
+struct Target
+    name: string
+    prefix: string
+    source: string
+
 main(args: []string)
-    if args.len != 4
-        eprints("usage: collation <allkeys.txt> <ucd dir> <out.sysl>\n")
+    if args.len != 4 && args.len != 6
+        eprints("usage: collation <allkeys.txt> <ucd dir> <out.sysl> [cldr <DUCET allkeys.txt>]\n")
         exit(2)
+
+    val target =
+        if args.len == 6 && args[4] == "cldr"
+            Target("sh.sysl.unicode.collation.cldr", "ccol", "CLDR root collation, `allkeys_CLDR.txt`,")
+        elif args.len == 6
+            die(s"unknown table kind: ${args[4]}")
+            Target("", "", "")
+        else
+            Target("sh.sysl.unicode.collation.data", "ucol", "Default Unicode Collation\n// Element Table (DUCET), `allkeys.txt`,")
 
     val t = Ducet(buf(), buf(), buf(), buf(), buf(), buf(), buf_filled(CodeSpace, NoEntry), buf(), buf(), buf())
     val version = read_allkeys(t, read_text(args[1]).unwrap())
 
-    val u = Ucd(buf_filled(CodeSpace, false), buf_filled(CodeSpace, false), buf_filled(CodeSpace, false))
+    // `allkeys_CLDR.txt` has no `@implicitweights` lines; the CLDR root takes the DUCET's
+    // (UTS #35 Part 5, "Root Collation"), so they are read from the DUCET of the same version.
+    if args.len == 6
+        if t.iw_lo.len() != 0 then die("the CLDR table has implicit weights of its own")
+
+        for whole in read_text(args[5]).unwrap().lines()
+            val line = strip_comment(whole)
+
+            if line.starts_with("@implicitweights")
+                val f = line["@implicitweights".len..<line.len].split(";")
+                val (lo, hi) = range_of(f[0])
+
+                t.iw_lo.push(lo)
+                t.iw_hi.push(hi)
+                t.iw_prim.push(hex(f[1]))
+
+    val u = Ucd(buf_filled(CodeSpace, false), buf_filled(CodeSpace, false), buf_filled(CodeSpace, false), buf_filled(CodeSpace, -1i32))
 
     read_unicode_data(u, read_text(args[2] + "/UnicodeData.txt").unwrap())
     read_prop_list(u, read_text(args[2] + "/PropList.txt").unwrap())
     read_blocks(u, read_text(args[2] + "/Blocks.txt").unwrap())
 
-    val out = render(version, t, u)
+    val out = render(target, version, t, u, args[1])
 
     write_text(args[3], out).unwrap()
     println(s"collation: DUCET $version, ${t.key_start.len()} entries, ${out.len} bytes written to ${args[3]}")
@@ -176,7 +210,9 @@ read_allkeys(t: Ducet, text: string) -> string
 
     version
 
-/** Assigned code points, the `First>`/`Last>` range rows included. */
+/** Assigned code points, the `First>`/`Last>` range rows included, and the value of each decimal
+ * digit (General Category `Nd`).
+ */
 read_unicode_data(u: Ucd, text: string)
     var first = 0usize
 
@@ -185,6 +221,8 @@ read_unicode_data(u: Ucd, text: string)
 
         val f = line.split(";")
         val cp = usize(hex(f[0]))
+
+        if f[2] == "Nd" then u.digit[cp] = i32(parse_int_base(f[6], 10).unwrap())
 
         if f[1].ends_with(", First>")
             first = cp
@@ -275,7 +313,26 @@ private child(tr: Trie, node: u32, cp: u32) -> u32
     tr.first[usize(node)] = made
     made
 
-render(version: string, t: Ducet, u: Ucd) -> string
+render(target: Target, version: string, t: Ducet, u: Ucd, source_file: string) -> string
+    // The decimal digits, as runs of consecutive code points whose values count up by one.
+    val dg_lo: Buf[u64] = buf()
+    val dg_hi: Buf[u64] = buf()
+    val dg_value: Buf[u64] = buf()
+
+    for cp in 0..<CodeSpace
+        val d = u.digit[cp]
+
+        if d < 0 then continue
+
+        val n = dg_lo.len()
+
+        if n > 0 && dg_hi[n - 1] + 1 == u64(cp) && u.digit[cp - 1] + 1 == d
+            dg_hi[n - 1] = u64(cp)
+        else
+            dg_lo.push(u64(cp))
+            dg_hi.push(u64(cp))
+            dg_value.push(u64(d))
+
     // The contraction trie: a root per starter, holding the starter's own entry.
     val tr = Trie(buf(), buf(), buf(), buf())
     val root_of = buf_filled(CodeSpace, NoEntry)
@@ -460,13 +517,19 @@ render(version: string, t: Ducet, u: Ucd) -> string
 
     var sb = str_builder()
 
-    sb.push("module sh.sysl.unicode.collation.data\n\n")
-    sb.push("// The Unicode Collation Algorithm's root tables, generated from the Default Unicode Collation\n")
-    sb.push(s"// Element Table (DUCET) $version, `allkeys.txt`, and the Unicode Character Database of the same\n")
-    sb.push("// version (`UnicodeData.txt`, `PropList.txt`, `Blocks.txt`). Not edited by hand: with the UCD files\n")
-    sb.push("// from https://www.unicode.org/Public/<version>/ucd/ in a directory, run at the repository root\n")
+    val p = target.prefix
+    val cap = p[0..<1].to_upper() + p[1..<p.len]
+    val leaf = target.name.split(".")
+    val out_file = target.name.replace_all(".", "/") + "/" + leaf[leaf.len - 1] + ".sysl"
+    val kind = if p == "ccol" then " cldr tests/data/collation/allkeys.txt" else ""
+
+    sb.push(s"module ${target.name}\n\n")
+    sb.push(s"// The Unicode Collation Algorithm's root tables, generated from the ${target.source} version\n")
+    sb.push(s"// $version, and the Unicode Character Database of the same version (`UnicodeData.txt`,\n")
+    sb.push("// `PropList.txt`, `Blocks.txt`). Not edited by hand: with the UCD files from\n")
+    sb.push("// https://www.unicode.org/Public/<version>/ucd/ in a directory, run at the repository root\n")
     sb.push("//\n")
-    sb.push("//   sysl run tools/collation -- tests/data/collation/allkeys.txt <ucd dir> sh/sysl/unicode/collation/data/data.sysl\n")
+    sb.push(s"//   sysl run tools/collation -- $source_file <ucd dir> $out_file$kind\n")
     sb.push("//\n")
     sb.push("// The data is Copyright (c) 1991-2026 Unicode, Inc., used under the Unicode License v3\n")
     sb.push("// (`LICENSE-UNICODE`).\n")
@@ -528,7 +591,11 @@ render(version: string, t: Ducet, u: Ucd) -> string
     emit(&sb, "ucol_implicit_prim", "u32", 4, im_prim, "Each range's first-element primary weight.")
     emit(&sb, "ucol_implicit_origin", "u32", 5, im_origin,
          "The code point each range's second-element primary counts from.")
-    sb.finish()
+    emit(&sb, "ucol_digit_lo", "u32", 5, dg_lo,
+         "The first code point of each run of decimal digits (General Category Nd), ascending; a run's\n * values count up by one from its first.")
+    emit(&sb, "ucol_digit_hi", "u32", 5, dg_hi, "The last code point of each run of decimal digits.")
+    emit(&sb, "ucol_digit_value", "u8", 1, dg_value, "The digit value of each run's first code point.")
+    sb.finish().replace_all("ucol_", p + "_").replace_all("Ucol", cap).replace_all("DUCET version the tables", "root table version the tables")
 
 /** One table as a `val` array: the first element carries the type, the rest are hexadecimal. */
 emit(sb: *StrBuilder, name: string, ty: string, digits: usize, xs: Buf[u64], doc: string)
