@@ -133,15 +133,24 @@ Contractions take the longest contiguous match, then unblocked non-starters (UTS
 
 A key is the weights of each level in turn — 1, 2, the case level (only with `case_level`), 3, 4
 (only at strength 4 or more under `Shifted` or `ShiftTrimmed`), then the identical level (only at
-`Identical`: each NFD code point as the two units `(cp >> 15) + 1` and `(cp & 0x7FFF) | 0x8000`) —
-each non-zero weight written as a 16-bit
+`Identical`: each NFD code point as the two units `(cp >> 15) + 2` and `(cp & 0x7FFF) | 0x8000`, and
+U+FFFE as the single unit `0001`) — each non-zero weight written as a 16-bit
 big-endian unit, with the unit `0000` between levels. No weight is zero, so `memcmp` of two keys is
 the collation order, and a string sorts before any string it is a level-wise prefix of. At strengths
 3 and 4 the key is unit for unit the bracketed key the conformance files print.
 
-`case_level` writes one unit per primary element, 1 for lower or uncased and 2 for upper (swapped by
-`case_first = Upper`); `case_first` adds that rank above each tertiary weight (`rank << 5 |
-tertiary`). `numeric` replaces each run of decimal digits — General Category Nd in any script, as
+**U+FFFE, the merge separator**, has the lowest primary of either root, so a string of fields joined by
+it sorts field by field: any difference in an earlier field outranks every difference in a later one,
+at every level. A backwards level 2 is reversed within each field, the separator weighing below every
+secondary weight there; at the identical level it sorts below every code point, U+0000 included.
+
+Each element has a case — lower (or uncased), mixed, or upper. A root element's follows from its
+tertiary weight; a tailored element takes the cases of its string's root letters, as ICU's
+`setCaseBits` gives them (one tailored primary standing for "uV" is mixed), and a tailored tertiary
+ignorable is upper. `case_level` writes one unit per primary element, 1, 2, 3 for lower, mixed, upper
+(reversed by `case_first = Upper`); `case_first` places a case rank above each tertiary weight
+(`rank << 6 | tertiary`): lower first ranks lower, mixed, upper as 1, 2, 3; upper first ranks a
+primary element's upper, mixed, lower as 0, 1, 3 and leaves ignorables at 1–3. `numeric` replaces each run of decimal digits — General Category Nd in any script, as
 CLDR defines it; superscripts and circled digits are not digits — with an element carrying the
 primary of zero, one whose primary is the count of significant digits, and each significant digit as
 the primary of the ASCII digit of its value, all with the common secondary and tertiary weights:
@@ -158,9 +167,10 @@ rebuilt. Keys made with different options are not comparable with each other.
 
 ## Planned
 
-- **Tailoring, the rest of ICU's behaviour**: case bits on tailored elements (ICU's `setCaseBits`),
-  U+FFFE as a merge separator at the identical and backwards-secondary levels, special reset
-  positions that earlier rules have moved, and a `maxVariable` change on a built `Collation`.
+- **Tailoring, the rest of ICU's behaviour**: the group-boundary primaries ICU's root has at the start
+  of each group (`[first variable]`, `[first regular]` and `[first trailing]` resets relative to them,
+  and resets to the `U+FDD1` boundary contractions), and a `maxVariable` change on a built
+  `Collation` with group ends derived from the root data.
 - **Per-locale tailorings** from CLDR, and a `collator(locale)` entry point reading BCP 47 `-u-`
   keywords (`co`, `ks`, `ka`, `kb`, `kc`, `kf`, `kn`, `kr`, `kv`).
 - **Script reordering** (`kr`), and **case bits exactly as CLDR's FractionalUCA assigns them** for

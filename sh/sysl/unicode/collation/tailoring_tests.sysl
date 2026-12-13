@@ -191,6 +191,127 @@ an_import_cycle_is_refused()
     val r = tailor_with_imports("[import xx]", Cldr, (lang, kind) -> Some("[import xx]"))
     assert(r.unwrap_err().reason == ImportTooDeep)
 
+private with_case_first(rules: string, first: CaseFirst) -> Collation
+    var c = ok(rules)
+    c.options.case_first = first
+    c
+
+private at_level(c: Collation, strength: u8) -> Collation
+    var d = c
+    d.options.strength = strength
+    d
+
+/** `a < b` with the first difference at level `level` (1–3). */
+private lt_at(c: Collation, a: string, b: string, level: u8) -> bool =
+    lt(c, a, b) && (level == 1 || at_level(c, level - 1).compare(a, b) == 0) && at_level(c, level).compare(a, b) == -1
+
+@test
+tailored_elements_take_the_cases_of_their_root_letters()
+    val rules = "&ae=ch=cH=Ch=CH"
+    val lower = with_case_first(rules, Lower)
+    assert(lower.compare("ae", "ch") == 0)
+    assert(lt_at(lower, "ch", "cH", 3))
+    assert(lt_at(lower, "cH", "Ch", 3))
+    assert(lt_at(lower, "Ch", "CH", 3))
+    val upper = with_case_first(rules, Upper)
+    assert(lt_at(upper, "CH", "Ch", 3))
+    assert(lt_at(upper, "cH", "ch", 3))
+    // Without a case option the case bits make no difference: the rules said `=`.
+    assert(ok(rules).compare("ch", "CH") == 0)
+
+@test
+a_single_tailored_primary_for_mixed_letters_is_mixed_case()
+    val rules = "&w<x=uv=uV=Uv=UV"
+    val lower = with_case_first(rules, Lower)
+    assert(lt_at(lower, "uv", "uV", 3))
+    assert(lower.compare("uV", "Uv") == 0)
+    assert(lt_at(lower, "Uv", "UV", 3))
+    val upper = with_case_first(rules, Upper)
+    assert(lt_at(upper, "UV", "uV", 3))
+    assert(lt_at(upper, "Uv", "uv", 3))
+    // The case level sees the same three cases.
+    var level = ok(rules)
+    level.options.case_level = true
+    level.options.strength = 2
+    assert(level.compare("uv", "uV") == -1)
+    assert(level.compare("uV", "Uv") == 0)
+    assert(level.compare("Uv", "UV") == -1)
+
+@test
+fewer_root_primaries_than_tailored_ones_leave_the_last_lower()
+    // "X" has one root primary for two tailored ones: the first takes its case, the last is lower.
+    val lower = with_case_first("&ab=X", Lower)
+    assert(lt_at(lower, "ab", "X", 3))
+    val upper = with_case_first("&ab=X", Upper)
+    assert(lt_at(upper, "X", "ab", 3))
+
+@test
+tertiary_ignorables_are_upper_case_and_follow_lower_case_under_upper_first()
+    val rules = "&\\u0001<<<t<<<T"
+    val lower = with_case_first(rules, Lower)
+    assert(lt_at(lower, "aAt", "ata", 3))
+    assert(lt_at(lower, "ata", "aTa", 3))
+    val upper = with_case_first(rules, Upper)
+    assert(lt_at(upper, "aaT", "ata", 3))
+    assert(lt_at(upper, "aA", "aa", 3))
+
+@test
+suppress_contractions_applies_where_it_stands()
+    val c = ok("&z<ch<\u{4D9}\u{436} [suppressContractions [\u{B7}c\u{4D9}]]")
+    // The tailored contraction "ch" and the root contraction of ә are gone.
+    assert(lt_at(c, "ch", "cH", 3))
+    assert(lt_at(c, "\u{4D9}", "\u{4D9}\u{308}", 2))
+    // The root's l|· (a contraction in the CLDR allkeys) is gone with ·.
+    assert(lt_at(c, "l", "l\u{B7}", 1))
+    // A rule after the setting may add a contraction again.
+    val again = ok("[suppressContractions [c]] &z<ch")
+    assert(lt_at(again, "cz", "ch", 1))
+    // A character with no contractions is unaffected.
+    assert(lt_at(ok("&a<b [suppressContractions [q]]"), "a", "b", 1))
+    assert(lt_at(ok("[suppressContractions [q]]"), "q", "r", 1))
+
+@test
+special_reset_positions_move_with_earlier_rules()
+    val v = ok("&[last variable]<x &[last variable]<y")
+    assert(lt_at(v, "x", "y", 1))
+    val p = ok("&[last primary ignorable]<<x<<<y &[last primary ignorable]<<z")
+    assert(lt_at(p, "x", "y", 3))
+    assert(lt_at(p, "y", "z", 2))
+    assert(lt_at(p, "z", " ", 1))
+    val s = ok("&[last secondary ignorable]<<<x &[last secondary ignorable]<<<y")
+    assert(lt_at(s, "x", "y", 3))
+    // Twice before the moved [first primary ignorable]: the later rule sorts first.
+    val b = ok("&[before 2][first primary ignorable]<<z &[before 2][first primary ignorable]<<y")
+    assert(lt_at(b, "y", "z", 2))
+    assert(lt_at(b, "z", "\u{301}", 2))
+
+@test
+a_java_style_rule_moves_the_first_primary_ignorable()
+    val c = ok("&\\u0001=equal<<<z<<x<<<w &[first tertiary ignorable]=a &[first primary ignorable]=b")
+    assert(c.compare("b", "x") == 0)
+    assert(lt_at(c, "z", "x", 2))
+    assert(lt_at(c, "b", "w", 3))
+    assert(c.compare("a", "") == 0)
+
+@test
+tailored_ignorables_start_above_every_tailored_weight_of_a_letter()
+    val sec = ok("&s<<r &[before 2][first primary ignorable]<<u")
+    assert(lt_at(sec, "sr", "sus", 2))
+    assert(lt_at(sec, "su", "s\u{332}", 2))
+    val ter = ok("&t<<<r &[before 3][first secondary ignorable]<<<u &[last secondary ignorable]<<<y")
+    assert(lt_at(ter, "tr", "tut", 3))
+    assert(lt_at(ter, "tut", "tyt", 3))
+
+@test
+an_escaped_surrogate_pair_is_one_supplementary_code_point()
+    val c = ok("&a<x\\ud800\\udc00b")
+    assert(lt_at(c, "a", "x\u{10000}b", 1))
+    assert(lt_at(c, "x\u{10000}b", "b", 1))
+    // A lone or reversed surrogate escape is still refused.
+    assert(reason_of("&a<\\ud800") == BadCharacter)
+    assert(reason_of("&a<\\udc00\\ud800") == BadCharacter)
+    assert(reason_of("&a<\\ud800\\u0041") == BadCharacter)
+
 @test
 too_many_tailorings_between_two_weights_overflow()
     var b = buf[u32]()
