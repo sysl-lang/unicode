@@ -294,7 +294,7 @@ sort_key_code_points(cps: []const u32, opts: CollationOptions) -> Buf[u8]
     out
 
 /** The code points of a string. */
-private code_points(s: string) -> Buf[u32]
+private[collation] code_points(s: string) -> Buf[u32]
     val out = buf[u32]()
     for ch in s.chars do out.push(u32(ch))
     out

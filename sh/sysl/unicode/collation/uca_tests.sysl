@@ -3,6 +3,7 @@ module sh.sysl.unicode.collation
 
 import sysl.buf.{Buf, buf}
 import sysl.text.{from_utf8, parse_int_base}
+import sh.sysl.unicode.normalization.nfd_code_points
 
 // The collation algorithm against every line of the vendored conformance files, then edge cases
 // the files do not single out, and the incremental comparison against sort keys.
@@ -84,3 +85,275 @@ every_shifted_conformance_line_passes()
     println("CollationTest_SHIFTED:", passed, "of", lines)
     assert_eq(lines, 212066)
     assert_eq(passed, lines)
+
+/** The README's collation examples, as written there. */
+@test
+the_readme_collation_examples_hold()
+    var opts = collation_options()
+    assert_eq(compare("cote", "c\u{F4}te", opts), -1)
+    opts.alternate = Alternate.Shifted
+    assert_eq(compare("ab", "a-b", opts), 0)
+    assert_eq(compare_keys(sort_key("a", opts).view(), sort_key("B", opts).view()), -1)
+
+/** The key of `s` as 16-bit units, for comparing against weights written out by hand. */
+private units(s: string, opts: CollationOptions) -> Buf[u32]
+    val k = sort_key(s, opts)
+    val out = buf[u32]()
+    for i in 0..<k.len() / 2 do out.push((u32(k[2 * i]) << 8) | u32(k[2 * i + 1]))
+    out
+
+private units_of(xs: []const u32) -> Buf[u32]
+    val out = buf[u32]()
+    for x in xs do out.push(x)
+    out
+
+/** `compare` and the keys agree on `a` and `b`, and the answer is `want`. */
+private orders(a: string, b: string, opts: CollationOptions, want: int)
+    assert_eq(compare(a, b, opts), want)
+    assert_eq(compare_keys(sort_key(a, opts).view(), sort_key(b, opts).view()), want)
+    assert_eq(compare(b, a, opts), -want)
+
+@test
+the_empty_string_has_only_separators_and_sorts_first()
+    assert(units("", at(3)) == units_of([0u32, 0]))
+    assert(units("", shifted(4)) == units_of([0u32, 0, 0]))
+    assert_eq(units("", at(1)).len(), 0usize)
+    orders("", "", at(3), 0)
+    orders("", "a", at(3), -1)
+    orders("", " ", at(3), -1)
+
+@test
+a_string_sorts_after_its_prefix_at_every_strength()
+    for s in 1..<5
+        orders("ab", "abc", at(u8(s)), -1)
+        orders("a", "a\u{301}", shifted(u8(s)), if s == 1 then 0 else -1)
+
+@test
+ignorables_alone_weigh_nothing_until_their_level()
+    orders("\u{0}", "", at(3), 0)
+    orders("\u{0}\u{0}a", "a", at(3), 0)
+    orders("\u{301}", "", at(1), 0)
+    orders("\u{301}", "", at(2), 1)
+    assert(units("\u{301}", at(3)) == units_of([0u32, 0x24, 0, 0x02]))
+
+@test
+variable_elements_follow_the_alternate_setting()
+    orders("a b", "ab", at(3), -1)
+    orders("a b", "ab", shifted(3), 0)
+    orders("a b", "ab", shifted(4), -1)
+    var blank = at(4)
+    blank.alternate = Blanked
+    orders("a b", "ab", blank, 0)
+    orders("a-b", "a b", blank, 0)
+    var trim = at(4)
+    trim.alternate = ShiftTrimmed
+    assert(units("ab", trim) == units_of([0x2485u32, 0x24A4, 0, 0x20, 0x20, 0, 0x02, 0x02, 0]))
+    orders("ab", "a b", trim, -1)
+    orders("ab", "ab", trim, 0)
+    // An ignorable after a variable goes with it under Shifted.
+    orders(" \u{301}", " ", shifted(3), 0)
+    orders(" \u{301}", " ", at(3), 1)
+
+@test
+the_variable_boundary_is_variable_high_inclusive()
+    var low = 0u32
+    var high = 0u32
+    var above = 0u32
+
+    for cp in 0u32..<0x110000
+        val e = elements(cp)
+        if e.len() != 1 then continue
+        val p = primary(e[0])
+        assert_eq(is_variable(e[0]), p >= variable_low && p <= variable_high)
+        if p == variable_low && low == 0 then low = cp
+        if p == variable_high && high == 0 then high = cp
+        if p > variable_high && above == 0 then above = cp
+
+    assert(low != 0 && high != 0 && above != 0)
+    val o = shifted(3)
+    assert_eq(sort_key_code_points(units_of([low]).view(), o).len(), 4usize)
+    assert_eq(sort_key_code_points(units_of([high]).view(), o).len(), 4usize)
+    assert_eq(sort_key_code_points(units_of([above]).view(), o).len(), 10usize)
+
+@test
+a_contraction_matches_whole_contiguous_and_discontiguous()
+    assert(entry(units_of([0x438u32, 0x306]).view()).is_some())
+    orders("\u{438}\u{306}", "\u{439}", at(3), 0)
+    // Dot below (ccc 220) does not block the breve (230): S2.1 takes the breve into the contraction.
+    orders("\u{438}\u{323}\u{306}", "\u{439}", at(1), 0)
+    orders("\u{438}\u{323}\u{306}", "\u{439}\u{323}", at(3), 0)
+    // An acute (230) blocks the breve (230): no contraction, the base letter stays и.
+    orders("\u{438}\u{301}\u{306}", "\u{438}", at(1), 0)
+    orders("\u{438}\u{301}\u{306}", "\u{439}", at(1), -1)
+    // A starter between them blocks it too.
+    orders("\u{438}a\u{306}", "\u{438}a", at(1), 0)
+
+@test
+the_longest_contractions_weigh_as_their_entries()
+    val text = from_utf8(embed("../../../../tests/data/collation/allkeys.txt")).unwrap()
+    var seen = 0
+
+    for whole in text.lines()
+        val line = whole.index_of("#") match
+            Some(k) -> whole[0..<k]
+            None -> whole
+        if line.trim().len == 0 || line.starts_with("@") then continue
+        val f = line.split(";")
+        val cps = buf[u32]()
+        for part in f[0].fields() do cps.push(hex(part))
+        // A contraction written in other than NFD is reached through its canonical equivalent.
+        if cps.len() < 2 || nfd_code_points(cps.view()) != cps then continue
+
+        val want = buf[u32]()
+        val l2 = buf[u32]()
+        val l3 = buf[u32]()
+        for ce in entry(cps.view()).unwrap()
+            if primary(ce) != 0 then want.push(primary(ce))
+            if secondary(ce) != 0 then l2.push(secondary(ce))
+            if tertiary(ce) != 0 then l3.push(tertiary(ce))
+        want.push(0)
+        for w in l2 do want.push(w)
+        want.push(0)
+        for w in l3 do want.push(w)
+
+        val k = sort_key_code_points(cps.view(), at(3))
+        val got = buf[u32]()
+        for i in 0..<k.len() / 2 do got.push((u32(k[2 * i]) << 8) | u32(k[2 * i + 1]))
+        if cps.len() == usize(max_contraction) then seen += 1
+        assert(got == want, line)
+
+    assert(seen > 0)
+
+@test
+a_hangul_syllable_weighs_as_its_jamo()
+    orders("\u{AC00}", "\u{1100}\u{1161}", at(3), 0)
+    orders("\u{AC01}", "\u{1100}\u{1161}\u{11A8}", at(3), 0)
+    orders("\u{AC00}", "\u{AC01}", at(1), -1)
+    orders("\u{D7A3}", "\u{AC00}", at(1), 1)
+
+@test
+implicit_weights_hold_at_the_range_edges()
+    for cp in [0x3400u32, 0x4DBF, 0x4E00, 0x9FFF, 0x20000, 0xE0000, 0x10FFFF, 0xD800, 0xDFFF]
+        val (p, q) = implicit_weights(cp)
+        val k = sort_key_code_points(units_of([cp]).view(), at(1))
+        assert_eq(k.len(), 4usize)
+        assert_eq((u32(k[0]) << 8) | u32(k[1]), p)
+        assert_eq((u32(k[2]) << 8) | u32(k[3]), q)
+
+    assert(units("\u{10FFFF}", at(1)) == units_of([0xFBE1u32, 0xFFFF]))
+    assert(units("\u{4E00}", at(1)) == units_of([0xFB40u32, 0xCE00]))
+    // Core Han before extension Han before unassigned.
+    orders("\u{9FFF}", "\u{3400}", at(1), -1)
+    orders("\u{4DBF}", "\u{20000}", at(1), -1)
+    orders("\u{3400}", "\u{10FFFF}", at(1), -1)
+    orders("\u{FFFD}", "\u{10FFFF}", at(1), 1)
+
+@test
+each_strength_sees_only_its_levels()
+    orders("a", "\u{E1}", at(1), 0)
+    orders("a", "\u{E1}", at(2), -1)
+    orders("a", "A", at(2), 0)
+    orders("a", "A", at(3), -1)
+    orders("ab", "a-b", shifted(3), 0)
+    orders("ab", "a-b", shifted(4), 1)
+    orders("b", "\u{E1}", at(1), 1)
+    // A level-1 difference anywhere outranks a level-2 difference earlier.
+    orders("\u{E1}a", "ab", at(3), -1)
+
+@test
+backwards_secondary_reads_level_two_from_the_end()
+    var fr = at(3)
+    fr.backwards_secondary = true
+    orders("cote", "c\u{F4}te", at(3), -1)
+    orders("c\u{F4}te", "cot\u{E9}", at(3), 1)
+    orders("c\u{F4}te", "cot\u{E9}", fr, -1)
+    orders("cot\u{E9}", "c\u{F4}t\u{E9}", fr, -1)
+    orders("cote", "c\u{F4}te", fr, -1)
+
+@test
+case_options_reorder_upper_and_lower()
+    var up = at(3)
+    up.case_first = Upper
+    orders("a", "A", up, 1)
+    orders("ab", "Ab", up, 1)
+    orders("Ab", "ab", at(3), 1)
+    var lo = at(3)
+    lo.case_first = Lower
+    orders("a", "A", lo, -1)
+    var cl = at(1)
+    cl.case_level = true
+    orders("a", "A", cl, -1)
+    orders("a", "\u{E1}", cl, 0)
+    cl.case_first = Upper
+    orders("a", "A", cl, 1)
+
+@test
+numeric_runs_compare_by_value()
+    var kn = at(3)
+    kn.numeric = true
+    orders("a2", "a10", kn, -1)
+    orders("a2", "a10", at(3), 1)
+    orders("a02", "a2", kn, 0)
+    orders("a0", "a00", kn, 0)
+    orders("a9b", "a10a", kn, -1)
+    orders("\u{661}\u{660}", "9", kn, 1)
+    orders("x100", "x99", kn, 1)
+
+/** One xorshift step: a tiny generator, the same sequence on every run. */
+private step(x0: u64) -> u64
+    var x = x0
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    x
+
+@test
+incremental_comparison_agrees_with_sort_keys_on_adversarial_text()
+    // Contraction starters, the marks that block and extend them, variables, ignorables,
+    // implicit and Hangul code points, digits, a lone surrogate and the last code point.
+    val alpha = code_points("a A\u{438}\u{306}\u{301}\u{323}\u{334} -!\u{0}\u{FFFE}\u{AC00}\u{1161}\u{4E00}09\u{F71}\u{F72}\u{FB2}\u{F80}\u{E9}\u{10FFFF}")
+    alpha.push(0xD800)
+
+    val optsets = buf[CollationOptions]()
+    optsets.push(at(3))
+    optsets.push(shifted(4))
+    var a = shifted(4)
+    a.alternate = ShiftTrimmed
+    a.backwards_secondary = true
+    optsets.push(a)
+    var b = at(3)
+    b.case_level = true
+    b.case_first = Upper
+    b.numeric = true
+    optsets.push(b)
+    var c = at(2)
+    c.alternate = Blanked
+    optsets.push(c)
+
+    var seed = 12345u64
+    var equal = 0
+
+    for round in 0..<3000
+        val x = buf[u32]()
+        val y = buf[u32]()
+        seed = step(seed)
+        val nx = seed % 6
+        for k in 0..<nx
+            seed = step(seed)
+            x.push(alpha[usize(seed % u64(alpha.len()))])
+        // Half the pairs share a prefix, so that differences land late.
+        for v in x do y.push(v)
+        seed = step(seed)
+        if seed % 2 == 0 then y.clear()
+        seed = step(seed)
+        val ny = seed % 4
+        for k in 0..<ny
+            seed = step(seed)
+            y.push(alpha[usize(seed % u64(alpha.len()))])
+
+        for o in optsets
+            val by_key = compare_keys(sort_key_code_points(x.view(), o).view(), sort_key_code_points(y.view(), o).view())
+            assert_eq(compare_code_points(x.view(), y.view(), o), by_key)
+            if by_key == 0 then equal += 1
+
+    assert(equal > 0)

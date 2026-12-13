@@ -4,9 +4,10 @@ Unicode algorithms and data for sysl, written in pure sysl. There is no C.
 
 - **Normalization (UAX #15) — complete.** NFC, NFD, NFKC and NFKD, the quick checks and
   `is_normalized`, conformant with the whole of `NormalizationTest.txt`.
-- **Collation (UTS #10) — the data is done; the algorithm is planned.** The DUCET root tables and their
-  lookups (a code point's collation elements, the contraction trie, implicit weights) are here. Sort
-  keys and comparison come next, in this package.
+- **Collation (UTS #10) — the UCA over the DUCET root.** Sort keys and comparison at strengths 1–4,
+  with the four variable-weighting options, French secondaries, case level, case first and numeric
+  ordering, conformant with every line of `CollationTest_NON_IGNORABLE.txt` and
+  `CollationTest_SHIFTED.txt`. The DUCET tables and their lookups are public too.
 
 *An independent sysl package for the Unicode Standard. It is not affiliated with or endorsed by
 Unicode, Inc.*
@@ -40,6 +41,16 @@ primary(elements(0x61)[0])     // 0x2485
 implicit_weights(0x4E00)       // (0xFB40, 0xCE00)
 ```
 
+```sysl
+import sh.sysl.unicode.collation.{Alternate, collation_options, compare, sort_key, compare_keys}
+
+var opts = collation_options()  // strength 3, non-ignorable
+compare("cote", "c\u{F4}te", opts)          // -1
+opts.alternate = Alternate.Shifted
+compare("ab", "a-b", opts)                  // 0: punctuation is ignored below strength 4
+compare_keys(sort_key("a", opts).view(), sort_key("B", opts).view())  // -1
+```
+
 ## API
 
 **`sh.sysl.unicode.normalization`**
@@ -69,12 +80,47 @@ implicit_weights(0x4E00)       // (0xFB40, 0xCE00)
 
 Hangul syllables have no DUCET entry: decompose them (NFD) before lookup.
 
+The algorithm, in the same module:
+
+| | |
+|---|---|
+| `CollationOptions{strength, alternate, backwards_secondary, case_level, case_first, numeric}` | `strength` 1–4; `alternate` is `Alternate.{NonIgnorable, Shifted, Blanked, ShiftTrimmed}`; the rest are BCP 47's `kb`, `kc`, `kf` (`CaseFirst.{Off, Upper, Lower}`) and `kn` |
+| `collation_options()` | UTS #10's defaults: strength 3, non-ignorable, every option off |
+| `sort_key(s, options) -> Buf[u8]`, `sort_key_code_points(cps, options)` | the sort key; the code point form also takes lone surrogates, weighed as unassigned code points |
+| `compare(a, b, options) -> int`, `compare_code_points(a, b, options)` | -1, 0 or 1, found level by level and stopping at the first difference, without building keys; always the sign `compare_keys` gives the two keys |
+| `compare_keys(a, b) -> int` | `memcmp` order of two keys |
+| `nfd_code_points(cps) -> Buf[u32]` (normalization) | NFD over code points rather than a string |
+
+Input is normalized to NFD first, so canonically equivalent strings always compare equal.
+Contractions take the longest contiguous match, then unblocked non-starters (UTS #10 S2.1).
+
+### The sort key
+
+A key is the weights of each level in turn — 1, 2, the case level (only with `case_level`), 3, then
+4 (only at strength 4 under `Shifted` or `ShiftTrimmed`) — each non-zero weight written as a 16-bit
+big-endian unit, with the unit `0000` between levels. No weight is zero, so `memcmp` of two keys is
+the collation order, and a string sorts before any string it is a level-wise prefix of. At strengths
+3 and 4 the key is unit for unit the bracketed key the conformance files print.
+
+`case_level` writes one unit per primary element, 1 for lower or uncased and 2 for upper (swapped by
+`case_first = Upper`); `case_first` adds that rank above each tertiary weight (`rank << 5 |
+tertiary`). `numeric` replaces each run of decimal digits with an element carrying the primary of
+zero, one whose primary is the count of significant digits, and the significant digits; leading
+zeros are ignored.
+
+**Stability.** A key depends on the options and on the pinned DUCET version above, nothing else. Keys
+are stable across releases of this package for as long as `ducet_version` is unchanged; a release that
+moves to a new Unicode version changes keys, says so in its notes, and stored keys (an index) must be
+rebuilt. Keys made with different options are not comparable with each other.
+
 ## Planned
 
-The collation algorithm itself: NFD, longest and discontiguous contraction matching, variable
-weighting (non-ignorable and shifted), sort keys and comparison, checked against
-`CollationTest_NON_IGNORABLE.txt` and `CollationTest_SHIFTED.txt` (already vendored in
-`tests/data/collation/`); then CLDR root tailoring.
+- **The CLDR root collation** (CLDR 49's `allkeys_CLDR.txt` and its root rules), which differs from
+  the DUCET in a few groups, then a **tailoring engine**: CLDR rule syntax (`&a < b <<< B`, resets,
+  expansions, prefixes) applied to the root by rewriting weights.
+- **Per-locale tailorings** from CLDR, and BCP 47 `-u-` keywords (`co`, `ks`, `ka`, `kb`, `kc`,
+  `kf`, `kn`, `kr`) parsed into `CollationOptions`. Script reordering (`kr`) and the identical level
+  (`ks-identic`) are not yet in `CollationOptions`.
 
 ## Regenerating the tables for a new Unicode version
 
@@ -95,13 +141,18 @@ entry counts in the tests, and run `sysl test .`.
 
 ## Tests
 
-`sysl test .` runs 67 tests: 35 for normalization — every line of the vendored
+`sysl test .` runs 84 tests: 35 for normalization — every line of the vendored
 `NormalizationTest.txt` (18.0.0) with all of its invariants and every unlisted code point, random text
 checked against a reference canonical ordering, the quick check against full normalization, Hangul,
-composition exclusions, the surrogate and table boundaries, and each malformed-UTF-8 case — and 32 for
-collation — every one of the 40,467 entries of the vendored `allkeys.txt` (974 contractions) read back
-through the lookups, the trie's structure, implicit weights for each kind of range, and the variable
-boundary. The suite also passes under AddressSanitizer
+composition exclusions, the surrogate and table boundaries, and each malformed-UTF-8 case — 32 for
+the collation tables — every one of the 40,467 entries of the vendored `allkeys.txt` (974
+contractions) read back through the lookups, the trie's structure, implicit weights for each kind of
+range, and the variable boundary — and 17 for the algorithm: all 212,066 lines of each conformance
+file (each key equal to the printed key, keys non-decreasing, `compare` agreeing), every NFD
+contraction weighed as its entry, contiguous, discontiguous and blocked contractions, Hangul,
+implicit weights at the range edges, each strength, alternate and option, and 3,000 random pairs over
+an adversarial alphabet with the incremental comparison checked against the keys under five option
+sets. The suite also passes under AddressSanitizer
 (`SYSL_EXTRA_CFLAGS="-fsanitize=address -g" sysl test .`, `instrumented: address (1 binary)`).
 
 ## Licence
