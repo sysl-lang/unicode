@@ -92,14 +92,13 @@ private struct IcuCounts
     failed: int
     refused: int
     locale: int
-    reorder: int
     import_data: int
 
 private run_icu(text: string) -> IcuCounts
     val lines = buf[string]()
     for line in text.lines() do lines.push(line)
 
-    var counts = IcuCounts(0, 0, 0, 0, 0, 0)
+    var counts = IcuCounts(0, 0, 0, 0, 0)
     var coll = tailor("", Cldr).unwrap()
     var skip = 0
     var name = ""
@@ -123,7 +122,7 @@ private run_icu(text: string) -> IcuCounts
             tailor_with_imports(rules, Cldr, (lang, kind) -> no_rules(lang, kind)) match
                 Ok(c) -> coll = c
                 Err(e) ->
-                    skip = if e.reason == ReorderUnsupported then 2 elif e.reason == ImportUnresolved then 3 else 5
+                    skip = if e.reason == ImportUnresolved then 3 else 5
                     if skip == 5 then println("refused:", name, "offset", e.offset)
         elif t.starts_with("@ root")
             coll = tailor("", Cldr).unwrap()
@@ -148,7 +147,9 @@ private run_icu(text: string) -> IcuCounts
                 elif key == "numeric"
                     coll.options.numeric = value == "on"
                 elif t.starts_with("% reorder")
-                    skip = 2
+                    val codes = buf[string]()
+                    for w in t["% reorder".len..].fields() do codes.push(w)
+                    coll.options.reorder = reordering(codes.view()).unwrap()
                 elif key == "maxVariable"
                     coll.options.max_variable = if value == "space" then Space elif value == "punct" then Punct elif value == "symbol" then Symbol else Currency
         elif t.starts_with("* compare")
@@ -171,8 +172,6 @@ private run_icu(text: string) -> IcuCounts
                 if !first
                     if skip == 1
                         counts.locale += 1
-                    elif skip == 2
-                        counts.reorder += 1
                     elif skip == 3
                         counts.import_data += 1
                     elif skip == 5
@@ -202,10 +201,9 @@ icu_collationtest_rules_blocks()
     val text = from_utf8(embed("../../../../tests/data/icu/collationtest.txt")).unwrap()
     val c = run_icu(text)
     println("collationtest.txt: passed", c.passed, "failed", c.failed, "refused", c.refused, "locale", c.locale,
-        "reorder", c.reorder, "import", c.import_data)
-    assert_eq(c.passed, 862)
+        "import", c.import_data)
+    assert_eq(c.passed, 898)
     assert_eq(c.refused, 0)
     assert_eq(c.locale, 343)
-    assert_eq(c.reorder, 36)
     assert_eq(c.import_data, 14)
     assert_eq(c.failed, 0)

@@ -1,0 +1,228 @@
+module sh.sysl.unicode.collation
+
+import sysl.buf.{Buf, buf, buf_filled}
+
+// Script reordering (UTS #35 Part 5, BCP 47's `kr`, the rules' `[reorder …]`), as ICU's
+// CollationData::makeReorderRanges builds it over the CLDR root.
+//
+// The root's primaries above U+FFFE's and below the trailing ones fall into reorder groups, each a
+// run of primaries from one `FDD1 x` group boundary up to the next: the special groups (spaces,
+// punctuation, symbols, currency symbols, digits), then one group per script, Han, and the
+// unassigned code points. Scripts whose boundaries share a primary (Hiragana and Katakana,
+// Meroitic Cursive and Meroitic Hieroglyphs) are one group, and so are the codes ICU makes
+// equivalent (Hrkt with them, Hans and Hant with Hani). A reordering permutes whole groups:
+//
+// 1. the special groups the list does not name, in their fixed order;
+// 2. the groups the list names before `others` (or all of them, when it has no `others`);
+// 3. every group not yet placed, in root order;
+// 4. the groups named after `others`, in list order, at the top.
+//
+// Each group keeps its own primaries in order and is moved by one offset, so a primary's new value
+// is its old one plus the offset of its group; the groups tile the same span as before.
+// Ignorables, U+FFFE's primary, the trailing primaries and the second element of an implicit pair
+// do not move. Which elements are variable is decided on the primaries before they move.
+
+/** Why a list of reorder codes was refused. */
+enum ReorderReason
+    /** A code that is neither a special reorder code nor a value of the Script property. */
+    UnknownCode
+    /** A group named twice: one code twice, two codes of one group (Hira and Kana, Hani and Hans),
+     * or `others` twice.
+     */
+    DuplicateCode
+    /** `default` with other codes; it may only stand alone. */
+    DefaultNotAlone
+
+/** A refused reorder list: why, and the index of the offending code. */
+struct ReorderError
+    reason: ReorderReason
+    index: usize
+
+/** A script reordering over the CLDR root: the codes it was built from, and the primary ranges it
+ * moves. The empty reordering keeps the root order.
+ */
+struct Reordering
+    private[collation] list: Buf[string]
+    /** The first root primary of each moved range, ascending, and where that range now starts;
+     * empty when nothing moves. The last range ends below `TrailingPrimary`.
+     */
+    private[collation] starts: Buf[u32]
+    private[collation] targets: Buf[u32]
+
+    /** The reorder codes as given. */
+    codes(self) -> []const string = self.list.view()
+
+    /** Whether any primary moves. */
+    is_reordered(self) -> bool = self.starts.len() > 0
+
+    /** The new root primary of a 16-bit root primary `p`. */
+    private[collation] remap(self, p: u32) -> u32
+        val n = self.starts.len()
+        if n == 0 || p < self.starts[0] || p >= TrailingPrimary then return p
+
+        var lo = 0usize
+        var hi = n
+
+        while hi - lo > 1
+            val mid = (lo + hi) / 2
+            if self.starts[mid] <= p then lo = mid else hi = mid
+
+        p - self.starts[lo] + self.targets[lo]
+
+/** The lowest trailing primary's root part: it and everything above never move. */
+private[collation] const TrailingPrimary: u32 = 0xFF00
+
+/** The reordering that keeps the root order. */
+no_reordering() -> Reordering = Reordering(buf[string](), buf[u32](), buf[u32]())
+
+/** A code's meaning once looked up: a group range, or one of these. */
+private const CodeNone: i64 = -1
+private const CodeOthers: i64 = -2
+private const CodeDefault: i64 = -3
+private const CodeUnknown: i64 = -4
+
+/** Builds a reordering over the CLDR root from reorder codes, as BCP 47's `kr` and the rules'
+ * `[reorder …]` name them: `space`, `punct`, `symbol`, `currency`, `digit` (any case), a value of
+ * the Script property (`Grek`, `Greek`; matched loosely, ignoring case, spaces, `-` and `_`),
+ * `others` or `Zzzz` (every group not named, placed where it stands), and `default`, which
+ * may only stand alone. A script with no group of its own in the root (`Zyyy`, `Zinh`, `Brai`) is
+ * accepted and moves nothing, as ICU does. An empty list, `default` alone and `others` alone keep
+ * the root order.
+ */
+reordering(codes: []const string) -> Result[Reordering, ReorderError]
+    val t = root_tables(Cldr)
+    val list = buf[string]()
+    for c in codes do list.push(c)
+
+    val ranges = range_starts(t)
+    val looked = buf[i64]()
+
+    for i in 0..<codes.len
+        val r = lookup_code(t, ranges, codes[i])
+        if r == CodeUnknown then return Err(ReorderError(UnknownCode, i))
+        if r == CodeDefault && codes.len > 1 then return Err(ReorderError(DefaultNotAlone, i))
+        looked.push(r)
+
+    val named = buf_filled(ranges.len(), false)
+    var others = codes.len
+
+    for i in 0..<codes.len
+        val r = looked[i]
+        if r == CodeOthers
+            if others < codes.len then return Err(ReorderError(DuplicateCode, i))
+            others = i
+        elif r >= 0
+            if named[usize(r)] then return Err(ReorderError(DuplicateCode, i))
+            named[usize(r)] = true
+
+    val empty = Reordering(list, buf[u32](), buf[u32]())
+    if codes.len == 0 || (codes.len == 1 && looked[0] < 0) then return Ok(empty)
+
+    val order = buf[usize]()
+    val placed = buf_filled(ranges.len(), false)
+
+    for kind in GroupSpace..<GroupDigit + 1
+        val r = special_range(t, ranges, kind)
+        if r >= 0 && !named[usize(r)]
+            order.push(usize(r))
+            placed[usize(r)] = true
+
+    for i in 0..<others
+        if looked[i] >= 0
+            order.push(usize(looked[i]))
+            placed[usize(looked[i])] = true
+
+    for r in 0..<ranges.len()
+        if !placed[r] && !named[r] then order.push(r)
+
+    for i in (others + 1)..<codes.len
+        if looked[i] >= 0 then order.push(usize(looked[i]))
+
+    // Each range's new start: the ranges in their new order, tiling the span from the first.
+    val target = buf_filled(ranges.len(), 0u32)
+    var at = ranges[0]
+
+    for r in order
+        target[r] = at
+        at += range_end(ranges, r) - ranges[r]
+
+    // Neighbouring ranges moved by the same offset become one.
+    val starts = buf[u32]()
+    val targets = buf[u32]()
+    var moved = false
+
+    for r in 0..<ranges.len()
+        if target[r] != ranges[r] then moved = true
+        val n = starts.len()
+        if n > 0 && targets[n - 1] + (ranges[r] - starts[n - 1]) == target[r] then continue
+        starts.push(ranges[r])
+        targets.push(target[r])
+
+    if !moved then return Ok(empty)
+
+    Ok(Reordering(list, starts, targets))
+
+/** The first primary of each reorder group range: the distinct group starts, ascending. */
+private range_starts(t: RootTables) -> Buf[u32]
+    val out = buf[u32]()
+    for s in t.group_start
+        if out.len() == 0 || out[out.len() - 1] != s then out.push(s)
+    out
+
+/** The primary just above a range's last. */
+private range_end(ranges: Buf[u32], r: usize) -> u32 = if r + 1 < ranges.len() then ranges[r + 1] else TrailingPrimary
+
+/** The range holding a group start. */
+private range_of_start(ranges: Buf[u32], s: u32) -> i64
+    for r in 0..<ranges.len()
+        if ranges[r] == s then return i64(r)
+    CodeNone
+
+/** The range of the first group of a special kind, or CodeNone. */
+private special_range(t: RootTables, ranges: Buf[u32], kind: u8) -> i64
+    for k in 0..<t.group_kind.len
+        if t.group_kind[k] == kind then return range_of_start(ranges, t.group_start[k])
+    CodeNone
+
+/** What a reorder code names: a range, or CodeNone, CodeOthers, CodeDefault or CodeUnknown. */
+private lookup_code(t: RootTables, ranges: Buf[u32], code: string) -> i64
+    if ascii_ieq(code, "space") then return special_range(t, ranges, GroupSpace)
+    if ascii_ieq(code, "punct") then return special_range(t, ranges, GroupPunct)
+    if ascii_ieq(code, "symbol") then return special_range(t, ranges, GroupSymbol)
+    if ascii_ieq(code, "currency") then return special_range(t, ranges, GroupCurrency)
+    if ascii_ieq(code, "digit") then return special_range(t, ranges, GroupDigit)
+    if ascii_ieq(code, "others") then return CodeOthers
+    if ascii_ieq(code, "default") then return CodeDefault
+
+    for a in 0..<t.script_alias.len
+        if loose_eq(code, t.script_alias[a])
+            if t.script_code[a] == "Zzzz" then return CodeOthers
+            val g = t.script_group[a]
+            if g == 0xFFFF then return CodeNone
+            return range_of_start(ranges, t.group_start[usize(g)])
+
+    CodeUnknown
+
+private fold_ascii(c: u8) -> u8 = if c >= u8('A') && c <= u8('Z') then c + 32 else c
+
+/** ASCII equality ignoring case. */
+private ascii_ieq(a: string, b: string) -> bool
+    if a.len != b.len then return false
+    for i in 0..<a.len
+        if fold_ascii(a[i]) != fold_ascii(b[i]) then return false
+    true
+
+private loose_skip(c: u8) -> bool = c == u8('_') || c == u8('-') || c == u8(' ') || c == u8('\t')
+
+/** Property-value equality as ICU matches names: ignoring case, spaces, `-` and `_`. */
+private loose_eq(a: string, b: string) -> bool
+    var i = 0usize
+    var j = 0usize
+
+    loop
+        while i < a.len && loose_skip(a[i]) do i += 1
+        while j < b.len && loose_skip(b[j]) do j += 1
+        if i == a.len || j == b.len then return i == a.len && j == b.len
+        if fold_ascii(a[i]) != fold_ascii(b[j]) then return false
+        i += 1
+        j += 1

@@ -66,6 +66,9 @@ enum MaxVariable
  * - `max_variable` (`kv`): which groups `alternate` treats as variable, `MaxVariable`. Over the
  *   CLDR root a group ends where FractionalUCA's next group begins; over the DUCET, which has no
  *   groups, just below the first character of the next one (U+203E, U+0060, U+00A4, U+0030).
+ * - `reorder` (`kr`): a script reordering, from `reordering`; it moves the CLDR root's reorder
+ *   groups and has no effect over the DUCET, which has none. `no_reordering()` keeps the root
+ *   order.
  */
 struct CollationOptions
     root: Root
@@ -76,15 +79,16 @@ struct CollationOptions
     case_first: CaseFirst
     numeric: bool
     max_variable: MaxVariable
+    reorder: Reordering
 
 /** The strength that compares every level and then the code points. */
 const Identical: u8 = 5
 
 /** UTS #10's defaults over the DUCET: tertiary strength, non-ignorable, no options. */
-collation_options() -> CollationOptions = CollationOptions(Ducet, 3, NonIgnorable, false, false, Off, false, Default)
+collation_options() -> CollationOptions = CollationOptions(Ducet, 3, NonIgnorable, false, false, Off, false, Default, no_reordering())
 
 /** The CLDR root collation's defaults: tertiary strength, non-ignorable, no options. */
-cldr_options() -> CollationOptions = CollationOptions(Cldr, 3, NonIgnorable, false, false, Off, false, Default)
+cldr_options() -> CollationOptions = CollationOptions(Cldr, 3, NonIgnorable, false, false, Off, false, Default, no_reordering())
 
 /** The highest wide primary a variable element may have under `max_variable`: the root part's
  * top sub-weight, so tailored primaries after the group's last root primary are variable too.
@@ -177,6 +181,18 @@ private[collation] struct Weigher
     wide: bool
     quaternary: bool
     variable_top: u32
+
+    /** A wide primary under the options' reordering: its root part moved with its reorder group,
+     * its sub-weight kept. Only the CLDR root has reorder groups.
+     */
+    reorder_primary(self, p: u32) -> u32
+        if self.opts.root != Cldr || !self.opts.reorder.is_reordered() then return p
+        (self.opts.reorder.remap(p >> 16) << 16) | (p & 0xFFFF)
+
+/** The bit of a wide element whose primary is not a weight of the root order and never moves
+ * with a reordering: a numeric run's digit count.
+ */
+private[collation] const FixedPrimary: u128 = 0x80
 
 /** A weigher over given tables, the variable top following the options' `max_variable`. */
 private[collation] weigher_over(opts: CollationOptions, t: RootTables, tail: TailTable, tailored: bool, wide: bool,
@@ -271,17 +287,22 @@ private struct CeCursor
 
     /** Variable weighting (UTS #10 §4) and the case options applied to one element. */
     private weigh(*self, ce: u128) -> u128
-        val p = wide_primary(ce)
+        val p0 = wide_primary(ce)
         val s = wide_secondary(ce)
         val t = wide_tertiary(ce)
         val opts = self.w.opts
         val alt = opts.alternate
         val low = self.w.tables.variable_low
 
-        if p == 0 && s == 0 && t == 0 then return 0
+        if p0 == 0 && s == 0 && t == 0 then return 0
+
+        // Variability is decided on the root order; the primary written, and the quaternary of a
+        // shifted element, are the reordered ones. The second element of an implicit pair (no
+        // tertiary weight) and a numeric run's digit count keep theirs.
+        val p = if t == 0 || (ce & FixedPrimary) != 0 then p0 else self.w.reorder_primary(p0)
 
         if alt != NonIgnorable
-            val variable = p != 0 && (p >> 16) >= low && p <= self.w.variable_top
+            val variable = p0 != 0 && (p0 >> 16) >= low && p0 <= self.w.variable_top
 
             if variable
                 self.after_variable = true
@@ -296,7 +317,7 @@ private struct CeCursor
         // pair, with no tertiary weight, has none.
         val shifting = alt == Shifted || alt == ShiftTrimmed
         val top = 0xFFFF0000u32 | wide_quaternary(ce)
-        val q = if t == 0 then 0u32 elif shifting then (if p != 0 && (p >> 16) < low then 0x10000u32 else top) elif self.w.quaternary then top else 0u32
+        val q = if t == 0 then 0u32 elif shifting then (if p0 != 0 && (p0 >> 16) < low then 0x10000u32 else top) elif self.w.quaternary then top else 0u32
         var w3 = u128(t)
 
         val c = case_of(ce)
@@ -466,7 +487,7 @@ private struct CeCursor
         val ct = t.common_tertiary
 
         self.pending.push(widen(element(zero, 0x20, ct, false)))
-        self.pending.push(widen(element(if count > 0xFFFE then 0xFFFE else u32(count), 0x20, ct, false)))
+        self.pending.push(widen(element(if count > 0xFFFE then 0xFFFE else u32(count), 0x20, ct, false)) | FixedPrimary)
 
         // Each digit weighs as its ASCII digit's primary; the CLDR root's digit primaries are not
         // consecutive, so each is looked up.

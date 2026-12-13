@@ -8,11 +8,11 @@ Unicode algorithms and data for sysl, written in pure sysl. There is no C.
   builds it from `FractionalUCA.txt`** (the root of every ICU collator, PostgreSQL's ICU
   collations among them). Sort keys and comparison at strengths 1–4 and identical, with the four
   variable-weighting options, `maxVariable`, French secondaries, case level, case first and
-  numeric ordering, conformant with every line of `CollationTest_NON_IGNORABLE.txt` and
+  numeric ordering and script reordering, conformant with every line of `CollationTest_NON_IGNORABLE.txt` and
   `CollationTest_SHIFTED.txt` over the DUCET and of CLDR's `CollationTest_CLDR_NON_IGNORABLE.txt`
   and `CollationTest_CLDR_SHIFTED.txt` over the CLDR root (see Tests for what is checked), and
   LDML tailoring rules passing every rules block of ICU's `collationtest.txt` that needs no
-  locale data, `[import]` or `[reorder]`. Both roots' tables and their lookups are public too.
+  locale data or `[import]`. Both roots' tables and their lookups are public too.
 
 *An independent sysl package for the Unicode Standard. It is not affiliated with or endorsed by
 Unicode, Inc.*
@@ -93,8 +93,10 @@ The algorithm, in the same module:
 
 | | |
 |---|---|
-| `CollationOptions{root, strength, alternate, backwards_secondary, case_level, case_first, numeric, max_variable}` | `root` is `Root.{Ducet, Cldr}`; `strength` 1–4, or `Identical` (5); `alternate` is `Alternate.{NonIgnorable, Shifted, Blanked, ShiftTrimmed}`; then BCP 47's `kb`, `kc`, `kf` (`CaseFirst.{Off, Upper, Lower}`), `kn` and `kv`: `max_variable` is `MaxVariable.{Default, Space, Punct, Symbol, Currency}`, the last group `alternate` treats as variable |
-| `collation_options()`, `cldr_options()` | the defaults over the DUCET and over the CLDR root: strength 3, non-ignorable, every option off, `max_variable` `Default` (DUCET's `*` elements; the CLDR root's spaces and punctuation, the same as `Punct`) |
+| `CollationOptions{root, strength, alternate, backwards_secondary, case_level, case_first, numeric, max_variable, reorder}` | `root` is `Root.{Ducet, Cldr}`; `strength` 1–4, or `Identical` (5); `alternate` is `Alternate.{NonIgnorable, Shifted, Blanked, ShiftTrimmed}`; then BCP 47's `kb`, `kc`, `kf` (`CaseFirst.{Off, Upper, Lower}`), `kn`, `kv` and `kr`: `max_variable` is `MaxVariable.{Default, Space, Punct, Symbol, Currency}`, the last group `alternate` treats as variable; `reorder` is a `Reordering` |
+| `collation_options()`, `cldr_options()` | the defaults over the DUCET and over the CLDR root: strength 3, non-ignorable, every option off, `max_variable` `Default` (DUCET's `*` elements; the CLDR root's spaces and punctuation, the same as `Punct`), `reorder` `no_reordering()` |
+| `reordering(codes) -> Result[Reordering, ReorderError]`, `no_reordering()` | a script reordering over the CLDR root from reorder codes (see below); `Reordering.codes()` gives the codes back, `is_reordered()` whether any primary moves |
+| `ReorderError{reason, index}` | `reason` is `ReorderReason.{UnknownCode, DuplicateCode, DefaultNotAlone}`; `index` is the offending code's place in the list |
 | `root_tables(root) -> RootTables` | either root's lookups as methods: `elements`, `has_entry`, `entry`, `contraction_root`, `contraction_child`, `has_children`, `node_elements`, `contraction`, `implicit_weights`, `implicit_elements`, `digit_value`, `is_variable`, and its `version`, `variable_low`, `variable_high`, `common_tertiary` |
 | `digit_value(cp) -> int` | the value of a decimal digit (General Category Nd), or -1 |
 | `sort_key(s, options) -> Buf[u8]`, `sort_key_code_points(cps, options)` | the sort key; the code point form also takes lone surrogates, weighed as unassigned code points |
@@ -117,15 +119,15 @@ and `''`, the escapes `\uXXXX` `\UXXXXXXXX` `\xXX` `\x{…}`, comments `#`, ever
 position (`[first tertiary ignorable]` … `[last trailing]`, `[top]`, `[variable top]`), and the
 settings `[strength]`, `[alternate]`, `[backwards 2]` (and `@`), `[caseLevel]`, `[caseFirst]`,
 `[numericOrdering]`, `[normalization]` (input is always normalized), `[hiraganaQ]` (accepted, no
-effect), `[maxVariable]`, `[suppressContractions [set]]` and `[optimize [set]]` (no effect).
-`[reorder]` is refused with `ReorderUnsupported`: script reordering is not built. A set is literal
+effect), `[maxVariable]`, `[reorder …]`, `[suppressContractions [set]]` and `[optimize [set]]` (no
+effect). A later `[reorder]` replaces an earlier one, an imported one included. A set is literal
 characters, ranges and nested sets; property sets are refused with `BadSet`.
 
 `TailoringReason`: `ExpectedReset`, `MissingRelation`, `MissingString`, `UnterminatedQuote`,
 `BadEscape`, `BadCharacter`, `BadStarred`, `BadPosition`, `BadSetting`, `BadSettingValue`,
 `BeforeMismatch`, `BeforeIgnorable`, `PrimaryAfterIgnorable`, `QuaternaryAfterIgnorable`,
-`BadPrefix`, `GapOverflow`, `BadSet`, `ImportUnresolved`, `ImportTooDeep`, `ReorderUnsupported`,
-`UnassignedReset`.
+`BadPrefix`, `GapOverflow`, `BadSet`, `ImportUnresolved`, `ImportTooDeep`, `UnknownReorderCode`,
+`DuplicateReorderCode`, `ReorderDefaultNotAlone`, `UnassignedReset`.
 
 Tailored weights are sub-weights: each level's weight is the root weight shifted left 16 bits, and a
 tailoring gives the nodes it places after a root weight that weight plus 1, 2, 3 …, so up to 65,535
@@ -176,6 +178,25 @@ primary of the next group's first character (U+203E after spaces, U+0060 after p
 after symbols, U+0030 after currency). `[maxVariable x]` in rules sets it, and it can be changed on
 a built `Collation` through `options`.
 
+**`reorder`** (`kr`, `[reorder …]`) permutes the CLDR root's reorder groups, as ICU's
+`CollationData::makeReorderRanges` does. The codes are `space`, `punct`, `symbol`, `currency`,
+`digit` (any case), a value of the Script property (`Grek` or `Greek`, matched as ICU matches
+property names: ignoring case, spaces, `-` and `_`; also `Hans` and `Hant`), `others` (or `Zzzz`,
+`Unknown`), and `default`. The new order is: the special groups the list does not name, in their
+fixed order (spaces, punctuation, symbols, currency, digits); the groups named before `others` (all
+of them, without `others`), in list order; every other group in root order, the unassigned code
+points among them; then the groups named after `others`, in list order. Each group keeps its own
+order and moves by one offset, and the groups tile the same primaries as before, so tailored
+weights move with the root weight they follow. Scripts whose groups share a primary move together:
+Hiragana, Katakana and `Hrkt`; Han, `Hans` and `Hant`; Meroitic Cursive and Meroitic Hieroglyphs.
+A script with no group of its own (`Zyyy`, `Zinh`, `Brai`) is accepted and moves nothing.
+Ignorables, U+FFFE, the trailing primaries (U+FFFD, U+FFFF) and the second element of an implicit
+pair never move. Which elements are variable is decided on the root order; the quaternary of a
+shifted element is its moved primary. An empty list, `default` alone and `others` alone keep the
+root order (`default` always means the root order here); naming a group twice (`Hira Kana`,
+`others` twice) is `DuplicateCode`, `default` with other codes `DefaultNotAlone`, anything else
+`UnknownCode`. The DUCET has no reorder groups, and a reordering has no effect over it.
+
 **Stability.** A key depends on the options and on the pinned versions above, nothing else. Keys
 are stable across releases of this package for as long as `ducet_version` is unchanged; a release that
 moves to a new Unicode version changes keys, says so in its notes, and stored keys (an index) must be
@@ -208,7 +229,9 @@ weights above. The mapping keeps every order the file has and leaves room for ta
 - **Groups and reordering.** The `U+FDD1 x` contractions give each group's boundary primary; the
   group's kind comes from the General Category of *x* (Zs space, P punctuation, Sc currency, other S
   symbol, Nd digit, else a script). The `[reorderingTokens]` and `[top_byte]` lines give the table of
-  reorder codes and the lead-byte ranges each covers, ready for `kr`.
+  reorder codes and the lead-byte ranges each covers. Each script group's script is its
+  representative's (`Scripts.txt`), and every Script value alias (`PropertyValueAliases.txt`) maps
+  to its script's group, which `kr` reads.
 
 Each table is generated: none of it is typed by hand. The CLDR root's printed keys in
 `allkeys_CLDR.txt` and its conformance files are in UCA form, and a test-only module generated from
@@ -218,8 +241,6 @@ Each table is generated: none of it is typed by hand. The CLDR root's printed ke
 
 - **Per-locale tailorings** from CLDR, and a `collator(locale)` entry point reading BCP 47 `-u-`
   keywords (`co`, `ks`, `ka`, `kb`, `kc`, `kf`, `kn`, `kr`, `kv`).
-- **Script reordering** (`kr`, `[reorder]`) over the reorder-group table the CLDR root already
-  carries.
 
 ## Regenerating the tables for a new Unicode version
 
@@ -235,7 +256,8 @@ sysl run tools/collation -- tests/data/collation/allkeys.txt <ucd dir> sh/sysl/u
 ```
 
 The CLDR root comes from ICU's `icu4c/source/data/unidata/FractionalUCA.txt` for the matching
-CLDR release; the test-only module checking the conformance files' printed keys comes from CLDR's
+CLDR release, and its run also reads `ucd/Scripts.txt` and `ucd/PropertyValueAliases.txt` from the
+same directory; the test-only module checking the conformance files' printed keys comes from CLDR's
 `common/uca/allkeys_CLDR.txt` (`https://github.com/unicode-org/cldr/tree/release-<n>/common/uca`),
 which has no `@implicitweights` lines of its own and takes the DUCET's:
 
@@ -253,7 +275,7 @@ assertions and the entry counts in the tests, and run `sysl test .`.
 
 ## Tests
 
-`sysl test .` runs 150 tests. For normalization: every line of the vendored
+`sysl test .` runs 191 tests. For normalization: every line of the vendored
 `NormalizationTest.txt` (18.0.0) with all of its invariants and every unlisted code point, random text
 checked against a reference canonical ordering, the quick check against full normalization, Hangul,
 composition exclusions, the surrogate and table boundaries, and each malformed-UTF-8 case. For the
@@ -269,8 +291,15 @@ key, keys non-decreasing, `compare` agreeing. All 210,186 lines of each CLDR roo
 every adjacent pair, the printed key checked against a key from the test-only `allkeys_CLDR.txt`
 tables under the same options, and no adjacent pair whose printed keys differ but which the CLDR root
 weighs equal. The CLDR root's own keys are in its mapped weights, not the printed UCA form, so they
-are compared by order, not unit for unit. Then ICU's `collationtest.txt`: 862 checks pass, 0 fail,
-none refused; the blocks skipped need locale data (343), `[reorder]` (36) or `[import]` (14).
+are compared by order, not unit for unit. Then ICU's `collationtest.txt`: 898 checks pass, 0 fail,
+none refused, its script reordering blocks among them; the blocks skipped need locale data (343) or
+`[import]` (14). Script reordering by hand: each special code and script, combinations, `others`
+first, in the middle and as `Zzzz`, the groups scripts share, single scripts in a shared lead byte,
+what never moves, every error with its index, reordering under `Shifted` and `max_variable`, the
+numeric digit count, the identical level, tailored weights, `[reorder]` in rules and on a built
+`Collation`, keys against `compare` under three reorderings, every primary's remapping checked as a
+bijection that keeps each group in order, and 300 random reorder lists checked against a model of
+the group order.
 `max_variable` over both roots at each group edge, on a built `Collation` and through
 `[maxVariable]`; resets to `[first variable]`, `[first regular]` and `[first trailing]`, and before
 them; the CLDR root's non-variable symbols, long s, siniform and Han-reference lines, prefix

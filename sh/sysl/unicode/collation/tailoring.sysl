@@ -59,8 +59,12 @@ enum TailoringReason
     ImportUnresolved
     /** `[import]`s nested more than eight deep, as an import cycle makes them. */
     ImportTooDeep
-    /** `[reorder]`: script reordering is not implemented. */
-    ReorderUnsupported
+    /** `[reorder]` with a code that is neither a special reorder code nor a Script value. */
+    UnknownReorderCode
+    /** `[reorder]` naming one reorder group twice (`ReorderReason.DuplicateCode`). */
+    DuplicateReorderCode
+    /** `[reorder]` with `default` and other codes. */
+    ReorderDefaultNotAlone
     /** A reset to an unassigned code point, whose implicit weight has no room after it. */
     UnassignedReset
 
@@ -633,7 +637,18 @@ private struct Builder
 
         if words.len() > 0 && self.at > 0 && self.cps[self.at - 1] != 0x5D then return err(BadSetting, start)
 
-        if eq_ascii(key, "reorder") then return err(ReorderUnsupported, start)
+        if eq_ascii(key, "reorder")
+            val codes = buf[string]()
+            for k in 1..<words.len() do codes.push(to_string(words[k]))
+            reordering(codes.view()) match
+                Ok(r) -> self.opts.reorder = r
+                Err(e) ->
+                    val why = e.reason match
+                        UnknownCode -> UnknownReorderCode
+                        DuplicateCode -> DuplicateReorderCode
+                        DefaultNotAlone -> ReorderDefaultNotAlone
+                    return err(why, start)
+            return Ok(())
 
         if eq_ascii(key, "import")
             if words.len() != 2 then return err(BadSettingValue, start)

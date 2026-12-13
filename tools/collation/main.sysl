@@ -11,7 +11,9 @@
 // `tests/data/cldr/FractionalUCA.txt`); `allkeys_CLDR.txt` is the same root in UCA form, which only the
 // conformance tests read. `<ucd dir>` holds the same version's `UnicodeData.txt`, `PropList.txt` and
 // `Blocks.txt`, from https://www.unicode.org/Public/<version>/ucd/; they decide which code points take
-// the implicit weights of UTS #10 §10.1. The output's header says what each table holds.
+// the implicit weights of UTS #10 §10.1. For the CLDR root it also holds `Scripts.txt` and
+// `PropertyValueAliases.txt`, which name the script of each reorder group. The output's header says
+// what each table holds.
 
 import sysl.buf.{Buf, buf, buf_filled}
 import sysl.container.{Map, map}
@@ -62,6 +64,16 @@ struct Ucd
     core_block: Buf[bool]
     digit: Buf[i32]
     group_kind: Buf[u8]
+    /** `Scripts.txt`'s ranges and the long script name of each. */
+    script_lo: Buf[u32]
+    script_hi: Buf[u32]
+    script_name: Buf[string]
+    /** Every alias of the Script property's values (`PropertyValueAliases.txt`'s `sc` lines) and
+     * the ISO 15924 code each names; the long name of each code.
+     */
+    sc_alias: Buf[string]
+    sc_code: Buf[string]
+    sc_long: Map[string, string]
 
 /** The special reorder group a code point's General Category puts it in, as FractionalUCA's
  * group-boundary contractions (`FDD1 263A`) name a group by a representative character: 1 space
@@ -115,11 +127,15 @@ main(args: []string)
             Target("sh.sysl.unicode.collation.data", "ucol", "Default Unicode Collation\n// Element Table (DUCET), `allkeys.txt`,")
 
     val u = Ucd(buf_filled(CodeSpace, false), buf_filled(CodeSpace, false), buf_filled(CodeSpace, false), buf_filled(CodeSpace, -1i32),
-        buf_filled(CodeSpace, 0u8))
+        buf_filled(CodeSpace, 0u8), buf(), buf(), buf(), buf(), buf(), map())
 
     read_unicode_data(u, read_text(args[2] + "/UnicodeData.txt").unwrap())
     read_prop_list(u, read_text(args[2] + "/PropList.txt").unwrap())
     read_blocks(u, read_text(args[2] + "/Blocks.txt").unwrap())
+
+    if fractional
+        read_scripts(u, read_text(args[2] + "/Scripts.txt").unwrap())
+        read_script_aliases(u, read_text(args[2] + "/PropertyValueAliases.txt").unwrap())
 
     val t = Ducet(buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf_filled(CodeSpace, NoEntry), buf(), buf(), buf())
 
@@ -629,7 +645,7 @@ render_fractional(f: Frac, wm: WeightMap, u: Ucd) -> string
         if at == NoEntry then die(s"FractionalUCA.txt has no [$name] line")
 
         val t = Ducet(buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf())
-        val u = Ucd(buf(), buf(), buf(), buf(), buf())
+        val u = Ucd(buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), buf(), map())
 
         pack_frac_ce(f, wm, u, t, usize(at))
         pos.push(u64(t.ces[0]))
@@ -661,6 +677,47 @@ render_fractional(f: Frac, wm: WeightMap, u: Ucd) -> string
         starts.push(w)
         reps.push(u64(rep))
         kinds.push(u64(u.group_kind[usize(rep)]))
+
+    // Each script group's script: its representative's. A script with no group of its own takes
+    // the group of a script whose reorder lead bytes are the same (Hrkt takes Hiragana's, Hans and
+    // Hant take Han's), as ICU makes them equivalent reorder codes.
+    val group_code: Buf[string] = buf()
+
+    for k in 0..<reps.len()
+        val code = if kinds[k] == u64(GroupScript) then script_code(u, u32(reps[k])) else ""
+        if code.len > 0 && group_of_code(group_code, code) != NoGroup then die(s"two groups of the script $code")
+        group_code.push(code)
+
+    // A script reorder token that is no value of the Script property (Hans and Hant, ISO 15924
+    // codes ICU knows) is an alias of itself.
+    for k in 0..<f.token_name.len()
+        val name = f.token_name[k]
+        if name.len != 4 || name[1] < u8('a') || name[1] > u8('z') then continue
+        var known = false
+        for c in u.sc_code
+            if c == name then known = true
+        if !known
+            u.sc_alias.push(name)
+            u.sc_code.push(name)
+
+    val alias_groups: Buf[u64] = buf()
+    var with_group = 0
+
+    for a in 0..<u.sc_alias.len()
+        val code = u.sc_code[a]
+        var g = group_of_code(group_code, code)
+
+        if g == NoGroup
+            val mine = token_of(f, code)
+            if mine < f.token_name.len()
+                for b in 0..<f.token_name.len()
+                    if b != mine && same_leads(f, mine, b) && group_of_code(group_code, f.token_name[b]) != NoGroup
+                        g = group_of_code(group_code, f.token_name[b])
+
+        if g != NoGroup && u.sc_alias[a] == code then with_group += 1
+        alias_groups.push(g)
+
+    println(s"collation: ${u.sc_alias.len()} script aliases, $with_group scripts with a reorder group")
 
     val index: Buf[u64] = buf()
     val leads: Buf[u64] = buf()
@@ -701,7 +758,46 @@ render_fractional(f: Frac, wm: WeightMap, u: Ucd) -> string
     emit(&sb, "ccol_reorder_index", "u32", 4, index,
          "Each reorder code's lead bytes in `ccol_reorder_leads`, first << 8 | count.")
     emit(&sb, "ccol_reorder_leads", "u8", 2, leads, "The fractional lead bytes of each reorder code, ascending.")
+    emit_strings(&sb, "ccol_script_alias", u.sc_alias,
+        "Every alias of a Script property value, from `PropertyValueAliases.txt`: the ISO 15924 code,\n * the long name, and any older alias; then the script reorder tokens that are no Script value\n * (Hans, Hant).")
+    emit_strings(&sb, "ccol_script_code", u.sc_code, "The ISO 15924 code each alias of `ccol_script_alias` names.")
+    emit(&sb, "ccol_script_group", "u32", 4, alias_groups,
+        "The reorder group of each alias's script, an index into `ccol_group_start`; 0xFFFF for a\n * script with no group of its own. A group is found by its representative's script\n * (`Scripts.txt`); Hrkt, Hans and Hant share the group of the script with their lead bytes.")
     sb.finish()
+
+/** A group index meaning none. */
+const NoGroup: u64 = 0xFFFF
+
+private group_of_code(group_code: Buf[string], code: string) -> u64
+    for k in 0..<group_code.len()
+        if group_code[k] == code then return u64(k)
+    NoGroup
+
+/** The index of a reorder token by name; the token count when there is none. */
+private token_of(f: Frac, name: string) -> usize
+    for k in 0..<f.token_name.len()
+        if f.token_name[k] == name then return k
+    f.token_name.len()
+
+/** Whether two reorder tokens have the same lead bytes. */
+private same_leads(f: Frac, a: usize, b: usize) -> bool
+    if f.token_count[a] != f.token_count[b] then return false
+    for i in 0..<usize(f.token_count[a])
+        if f.token_leads[usize(f.token_first[a]) + i] != f.token_leads[usize(f.token_first[b]) + i] then return false
+    true
+
+/** A table of strings as a `val` array, ten to a line. */
+emit_strings(sb: *StrBuilder, name: string, xs: Buf[string], doc: string)
+    sb.push(s"/** $doc */\n")
+    sb.push(s"private[collation] val $name = [")
+
+    for k in 0..<xs.len()
+        if k > 0
+            sb.push(",")
+            if k % 10 == 0 then sb.push("\n    ") else sb.push(" ")
+        sb.push(s"\"${xs[k]}\"")
+
+    sb.push("]\n\n")
 
 /** Maps each distinct weight of `xs` to `base` plus its rank counted from `common`. */
 private rank_from_common(xs: Buf[u32], common: u32, base: u32, max: u32, wmap: Map[u32, u32], name: string)
@@ -768,6 +864,47 @@ read_blocks(u: Ucd, text: string)
             val (lo, hi) = range_of(f[0])
 
             for c in usize(lo)..<usize(hi) + 1 do u.core_block[c] = true
+
+read_scripts(u: Ucd, text: string)
+    for whole in text.lines()
+        val line = strip_comment(whole)
+
+        if line.trim().len == 0 then continue
+
+        val f = line.split(";")
+        val (lo, hi) = range_of(f[0])
+
+        u.script_lo.push(lo)
+        u.script_hi.push(hi)
+        u.script_name.push(f[1].trim())
+
+/** The `sc` lines: `sc ; Grek ; Greek`, some with further aliases (`sc ; Copt ; Coptic ; Qaac`). */
+read_script_aliases(u: Ucd, text: string)
+    for whole in text.lines()
+        val line = strip_comment(whole)
+        val f = line.split(";")
+
+        if f.len < 3 || f[0].trim() != "sc" then continue
+
+        val code = f[1].trim()
+        u.sc_long.put(f[2].trim(), code)
+
+        for k in 1..<f.len
+            u.sc_alias.push(f[k].trim())
+            u.sc_code.push(code)
+
+/** The ISO 15924 code of a code point's Script: `Zzzz` (Unknown) when `Scripts.txt` lists none. */
+private script_code(u: Ucd, cp: u32) -> string
+    for k in 0..<u.script_lo.len()
+        if cp >= u.script_lo[k] && cp <= u.script_hi[k]
+            return u.sc_long.get(u.script_name[k]) match
+                Some(c) -> c
+                None -> die_str(s"no alias for the script ${u.script_name[k]}")
+    "Zzzz"
+
+private die_str(msg: string) -> string
+    die(msg)
+    ""
 
 /** The first implicit weight's primary for `cp` and the origin its second weight counts from, or
  * `(0, 0)` when `cp` takes the unassigned weights (UTS #10 §10.1, Table 16).

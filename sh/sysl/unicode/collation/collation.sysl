@@ -32,6 +32,7 @@ private[collation] const GroupSpace: u8 = 1
 private[collation] const GroupPunct: u8 = 2
 private[collation] const GroupSymbol: u8 = 3
 private[collation] const GroupCurrency: u8 = 4
+private[collation] const GroupDigit: u8 = 5
 
 /** One root's tables: the version, the trie and its bounds, the contraction trie, the implicit
  * ranges and the decimal digits, as views of the generated arrays.
@@ -69,6 +70,9 @@ struct RootTables
     private[collation] reorder_names: []const string
     private[collation] reorder_index: []const u32
     private[collation] reorder_leads: []const u8
+    private[collation] script_alias: []const string
+    private[collation] script_code: []const string
+    private[collation] script_group: []const u32
 
     /** Whether a packed element of this root is variable: its primary lies in the root's variable
      * range.
@@ -261,13 +265,14 @@ private val ducet_tables = RootTables(ucol_version, UcolTrieLimit, UcolVariableL
     ucol_ctr_ces[..], ucol_ctr_kids[..], ucol_implicit_lo[..], ucol_implicit_hi[..], ucol_implicit_prim[..],
     ucol_implicit_origin[..], ucol_digit_lo[..], ucol_digit_hi[..], ucol_digit_value[..], no_u32[0..<0],
     no_u32[0..<0], no_u32[0..<0], no_u8[0..<0], no_u32[0..<0], no_u32[0..<0], no_names[0..<0], no_u32[0..<0],
-    no_u8[0..<0])
+    no_u8[0..<0], no_names[0..<0], no_names[0..<0], no_u32[0..<0])
 
 private val cldr_tables = RootTables(ccol_version, CcolTrieLimit, CcolVariableLow, CcolVariableHigh,
     CcolMaxExpansion, CcolMaxContraction, CcolCommonTertiary, ccol_stage1[..], ccol_stage2[..], ccol_ces[..], ccol_ctr_cp[..],
     ccol_ctr_ces[..], ccol_ctr_kids[..], ccol_implicit_lo[..], ccol_implicit_hi[..], ccol_implicit_prim[..],
     ccol_implicit_origin[..], ccol_digit_lo[..], ccol_digit_hi[..], ccol_digit_value[..], ccol_positions[..],
-    ccol_group_start[..], ccol_group_char[..], ccol_group_kind[..], ccol_lead_low[..], ccol_lead_high[..], ccol_reorder_names[..], ccol_reorder_index[..], ccol_reorder_leads[..])
+    ccol_group_start[..], ccol_group_char[..], ccol_group_kind[..], ccol_lead_low[..], ccol_lead_high[..], ccol_reorder_names[..], ccol_reorder_index[..], ccol_reorder_leads[..],
+    ccol_script_alias[..], ccol_script_code[..], ccol_script_group[..])
 
 /** Tables over generated arrays without the CLDR root's positions and reorder groups: the DUCET's
  * shape, as the conformance tests build for CLDR's UCA-form root.
@@ -280,7 +285,7 @@ private[collation] plain_tables(version: string, trie_limit: u32, variable_low: 
     RootTables(version, trie_limit, variable_low, variable_high, max_expansion, max_contraction, 0x02, stage1, stage2,
         ces, ctr_cp, ctr_ces, ctr_kids, implicit_lo, implicit_hi, implicit_prim, implicit_origin, digit_lo,
         digit_hi, digit_first, no_u32[0..<0], no_u32[0..<0], no_u32[0..<0], no_u8[0..<0], no_u32[0..<0],
-        no_u32[0..<0], no_names[0..<0], no_u32[0..<0], no_u8[0..<0])
+        no_u32[0..<0], no_names[0..<0], no_u32[0..<0], no_u8[0..<0], no_names[0..<0], no_names[0..<0], no_u32[0..<0])
 
 /** The tables of a root collation. */
 root_tables(root: Root) -> RootTables = if root == Ducet then ducet_tables else cldr_tables

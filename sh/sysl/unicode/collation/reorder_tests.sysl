@@ -1,0 +1,494 @@
+module sh.sysl.unicode.collation
+@tests
+
+import sysl.buf.{Buf, buf, buf_filled}
+
+// Script reordering by hand: each reorder code, combinations, `others` anywhere, the groups scripts
+// share, what never moves, every error, reordering under the variable options, tailored weights,
+// the rules' `[reorder]`, and a property test against a model of the group order.
+
+private rd(codes: []const string) -> Reordering = reordering(codes).unwrap()
+
+private refused(codes: []const string) -> ReorderError = reordering(codes).unwrap_err()
+
+private reordered(codes: []const string) -> CollationOptions
+    var o = cldr_options()
+    o.reorder = rd(codes)
+    o
+
+/** Whether `a` sorts before `b`, by `compare` and by the sort keys alike. */
+private lt(o: CollationOptions, a: string, b: string) -> bool =
+    compare(a, b, o) == -1 && compare_keys(sort_key(a, o).view(), sort_key(b, o).view()) == -1
+
+/** Whether the strings ascend strictly under the options. */
+private ascending(o: CollationOptions, xs: []const string) -> bool
+    for i in 1..<xs.len
+        if !lt(o, xs[i - 1], xs[i]) then return false
+    true
+
+private ch(cp: u32) -> string = to_string(one_cp(cp))
+
+// One character of each group the tests move: space, punctuation, symbol, currency, digit, Latin,
+// Greek, Cyrillic, Han.
+private val sp = " "
+private val pu = "?"
+private val sy = "+"
+private val cu = "$"
+private val di = "5"
+private val la = "a"
+private val gr = "\u{3B1}"
+private val cy = "\u{431}"
+private val ha = "\u{4E02}"
+
+@test
+the_root_order_without_a_reordering()
+    assert(ascending(cldr_options(), [sp, pu, sy, cu, di, la, gr, cy, ha]))
+    assert(!no_reordering().is_reordered())
+    assert_eq(no_reordering().codes().len, 0)
+
+@test
+space_moves_after_the_other_special_groups()
+    assert(ascending(reordered(["space"]), [pu, sy, cu, di, sp, la, gr]))
+
+@test
+punct_moves_after_the_other_special_groups()
+    assert(ascending(reordered(["punct"]), [sp, sy, cu, di, pu, la]))
+
+@test
+symbol_moves_after_the_other_special_groups()
+    assert(ascending(reordered(["symbol"]), [sp, pu, cu, di, sy, la]))
+
+@test
+currency_moves_after_the_other_special_groups()
+    assert(ascending(reordered(["currency"]), [sp, pu, sy, di, cu, la]))
+
+@test
+digit_alone_is_already_where_it_would_go()
+    // The special groups it does not name come first, then digits, then the scripts: the root order.
+    assert(!rd(["digit"]).is_reordered())
+    assert(!rd(["space", "punct", "symbol", "currency", "digit"]).is_reordered())
+    assert(!rd(["Latn"]).is_reordered())
+
+@test
+a_script_moves_before_the_other_scripts_after_the_special_groups()
+    assert(ascending(reordered(["Grek"]), [sp, pu, sy, cu, di, gr, la, cy, ha]))
+
+@test
+scripts_take_the_order_of_the_list()
+    assert(ascending(reordered(["Cyrl", "Grek", "Latn"]), [di, cy, gr, la, ha]))
+    assert(ascending(reordered(["Hani", "Cyrl"]), [di, ha, cy, la, gr]))
+
+@test
+special_groups_and_scripts_mix()
+    // Specials not named first in their fixed order, then the list in its order, then the rest.
+    assert(ascending(reordered(["Grek", "punct", "space"]), [sy, cu, di, gr, pu, sp, la, cy]))
+    assert(ascending(reordered(["digit", "Grek", "currency"]), [sp, pu, sy, di, gr, cu, la, cy]))
+
+@test
+others_in_the_middle_puts_what_follows_it_at_the_top()
+    val o = reordered(["Grek", "others", "Latn"])
+    assert(ascending(o, [di, gr, cy, ha, la, "\u{FFFD}"]))
+
+@test
+others_first_puts_the_whole_list_at_the_top()
+    assert(ascending(reordered(["others", "Grek", "digit"]), [sp, pu, sy, cu, la, cy, ha, gr, di]))
+
+@test
+zzzz_and_unknown_mean_others()
+    for name in ["Zzzz", "zzzz", "Unknown", "others", "OTHERS"]
+        val codes = buf[string]()
+        codes.push(name)
+        codes.push("Grek")
+        var o = cldr_options()
+        o.reorder = rd(codes.view())
+        assert(ascending(o, [di, la, cy, ha, gr]))
+
+@test
+the_icu_script_reordering_sample()
+    // ICU's collationtest.txt, "script reordering".
+    assert(ascending(reordered(["Hani", "Zzzz", "digit"]), ["?", "+", "\u{4E02}", "a", "\u{3B1}", "5"]))
+
+@test
+hiragana_and_katakana_move_together()
+    for code in ["Hira", "Kana", "Hrkt", "Hiragana", "Katakana", "Katakana_Or_Hiragana"]
+        val codes = buf[string]()
+        codes.push(code)
+        var o = cldr_options()
+        o.reorder = rd(codes.view())
+        assert(lt(o, "\u{304B}", "a"))
+        assert(lt(o, "\u{30AB}", "a"))
+        assert(lt(o, di, "\u{304B}"))
+
+@test
+han_simplified_and_traditional_name_one_group()
+    for code in ["Hani", "Hans", "Hant", "Han"]
+        val codes = buf[string]()
+        codes.push(code)
+        var o = cldr_options()
+        o.reorder = rd(codes.view())
+        assert(ascending(o, [di, ha, la]))
+
+@test
+meroitic_cursive_and_hieroglyphs_share_a_group()
+    // Their group boundaries in FractionalUCA share a primary.
+    assert(ascending(reordered(["Merc"]), [di, ch(0x109A0), la]))
+    assert(ascending(reordered(["Merc"]), [di, ch(0x10980), la]))
+    assert(refused(["Mero", "Merc"]).reason == DuplicateCode)
+
+@test
+single_scripts_move_not_their_lead_byte()
+    // ICU's collationtest.txt, "reorder single scripts not groups": Old Italic and Shavian share
+    // Gothic's lead byte and stay behind.
+    assert(ascending(reordered(["Goth", "Latn"]), ["4", ch(0x10330), "L", "\u{3A9}", ch(0x10308), ch(0x10450)]))
+
+@test
+trailing_primaries_and_the_merge_separator_never_move()
+    val o = reordered(["Zzzz", "Grek"])
+    assert(ascending(o, ["L", "\u{5B57}", "\u{3A9}", "\u{FFFD}", "\u{FFFF}"]))
+    val s = reordered(["others", "space", "punct"])
+    assert(ascending(s, ["\u{FFFE}", sy, la, sp, pu]))
+    assert(lt(s, "a\u{FFFE}z", "a "))
+    assert(lt(s, "a\u{FFFE}z", "a?"))
+
+@test
+unassigned_code_points_move_with_the_rest()
+    val o = reordered(["others", "Latn"])
+    assert(ascending(o, [gr, ha, ch(0xE0080), la, "\u{FFFD}"]))
+
+@test
+ignorables_are_unaffected()
+    val o = reordered(["Grek", "others", "Latn"])
+    val root = cldr_options()
+    for s in ["\u{301}", "\u{0}", "\u{301}\u{323}", ""]
+        assert_eq(sort_key(s, o).view(), sort_key(s, root).view())
+    assert(compare("a\u{301}", "a", o) == 1)
+    assert(compare("a\u{0}", "a", o) == 0)
+    assert(compare("\u{3B1}\u{301}", "\u{3B1}\u{300}", o) == compare("\u{3B1}\u{301}", "\u{3B1}\u{300}", root))
+
+@test
+secondary_and_tertiary_differences_are_unchanged()
+    val o = reordered(["Grek"])
+    assert(compare("a", "A", o) == -1)
+    assert(compare("\u{3B1}", "\u{391}", o) == -1)
+    assert(compare("\u{3AC}", "\u{3B1}", o) == 1)
+
+@test
+an_empty_list_default_or_others_alone_keep_the_root_order()
+    for codes in [[""], ["default"], ["others"], ["Zzzz"], ["DEFAULT"]]
+        val list = buf[string]()
+        if codes[0].len > 0 then list.push(codes[0])
+        val r = rd(list.view())
+        assert(!r.is_reordered())
+        assert_eq(r.codes().len, list.len())
+    val d = rd(["default"])
+    assert(d.codes()[0] == "default")
+
+@test
+a_script_with_no_group_of_its_own_moves_nothing()
+    for code in ["Zyyy", "Common", "Zinh", "Inherited", "Brai", "Qaai"]
+        val codes = buf[string]()
+        codes.push(code)
+        assert(!rd(codes.view()).is_reordered())
+    // It takes no place in the list either.
+    assert(ascending(reordered(["Brai", "Grek", "Zyyy"]), [di, gr, la]))
+    assert(rd(["Zyyy", "Zyyy"]).is_reordered() == false)
+
+@test
+names_match_as_icu_matches_them()
+    for code in ["Grek", "grek", "GREK", "Greek", "greek", " G-r_e e k "]
+        val codes = buf[string]()
+        codes.push(code)
+        var o = cldr_options()
+        o.reorder = rd(codes.view())
+        assert(lt(o, gr, la))
+    for code in ["Old_Italic", "old italic", "Old-Italic", "Ital"]
+        val codes = buf[string]()
+        codes.push(code)
+        var o = cldr_options()
+        o.reorder = rd(codes.view())
+        assert(lt(o, ch(0x10308), la))
+    assert(ascending(reordered(["SPACE", "Punct"]), [sy, sp, pu]))
+
+@test
+a_repeated_code_is_refused_with_its_index()
+    val e = refused(["Grek", "Latn", "Grek"])
+    assert(e.reason == DuplicateCode)
+    assert_eq(e.index, 2)
+    assert(refused(["Grek", "greek"]).reason == DuplicateCode)
+    assert(refused(["digit", "digit"]).reason == DuplicateCode)
+    assert(refused(["Hira", "Kana"]).reason == DuplicateCode)
+    assert(refused(["Hani", "Hant"]).reason == DuplicateCode)
+    assert_eq(refused(["Latn", "others", "Latn"]).index, 2)
+
+@test
+others_twice_is_refused()
+    val e = refused(["others", "Grek", "Zzzz"])
+    assert(e.reason == DuplicateCode)
+    assert_eq(e.index, 2)
+
+@test
+an_unknown_code_is_refused_with_its_index()
+    val e = refused(["Grek", "Xyzw"])
+    assert(e.reason == UnknownCode)
+    assert_eq(e.index, 1)
+    assert(refused([""]).reason == UnknownCode)
+    assert(refused(["punctuation"]).reason == UnknownCode)
+    assert(refused(["Latn Grek"]).reason == UnknownCode)
+    // An unknown code is reported before a duplicate earlier in the list.
+    assert(refused(["Grek", "Grek", "nope"]).reason == UnknownCode)
+
+@test
+default_with_other_codes_is_refused()
+    val first = refused(["default", "Latn"])
+    assert(first.reason == DefaultNotAlone)
+    assert_eq(first.index, 0)
+    assert_eq(refused(["Latn", "default"]).index, 1)
+    assert(refused(["others", "default"]).reason == DefaultNotAlone)
+
+@test
+variability_is_decided_before_the_primaries_move()
+    // ICU's collationtest.txt, "shifted+reordering": punctuation and spaces moved above Greek are
+    // still variable, and their quaternaries follow the new order.
+    var o = reordered(["Grek", "punct", "space"])
+    o.alternate = Shifted
+    o.strength = 4
+    assert(ascending(o, ["(", ")", " ", "`", "^", "$", "\u{20AC}", "0", "\u{3B5}", "e"]))
+    assert(compare("e(e", "e)e", o) == -1)
+    assert(compare("e)e", "e e", o) == -1)
+    assert(compare("e e", "ee", o) == -1)
+    o.strength = 3
+    assert(compare("(", " ", o) == 0)
+    assert(compare("e(e", "ee", o) == 0)
+
+@test
+max_variable_follows_the_root_groups_not_the_moved_ones()
+    var o = reordered(["symbol", "punct"])
+    o.alternate = Shifted
+    o.max_variable = Symbol
+    o.strength = 3
+    assert(compare("a+b", "ab", o) == 0)
+    assert(compare("a?b", "ab", o) == 0)
+    assert(compare("a$b", "ab", o) == -1)
+    o.strength = 4
+    // Symbols now sort before punctuation, at the quaternary level too.
+    assert(lt(o, "+", "?"))
+    var root = cldr_options()
+    root.alternate = Shifted
+    root.max_variable = Symbol
+    root.strength = 4
+    assert(lt(root, "?", "+"))
+
+@test
+currency_moved_below_the_variable_groups_stays_regular()
+    var o = reordered(["currency", "space"])
+    o.alternate = Shifted
+    o.strength = 3
+    assert(compare("a$b", "ab", o) == -1)
+    assert(compare("a b", "ab", o) == 0)
+
+@test
+the_identical_level_breaks_ties_after_the_reordered_primaries()
+    var o = reordered(["Hani", "Grek"])
+    o.strength = Identical
+    assert(lt(o, ha, gr))
+    assert(compare("a", "a", o) == 0)
+    assert(lt(o, "a", "a\u{0}"))
+    assert(compare("\u{212B}", "\u{C5}", o) == 0)
+
+@test
+numeric_ordering_moves_the_digits_and_keeps_the_digit_count()
+    var o = reordered(["Latn", "digit"])
+    o.numeric = true
+    assert(ascending(o, ["a", "2", "10", "100"]))
+    // A count of 768 digits lies in the root's punctuation primaries, one of 1280 in its symbols;
+    // moving those groups must not move the counts.
+    var p = reordered(["punct"])
+    p.numeric = true
+    var short = ""
+    var long = ""
+    for _ in 0..<768 do short = short + "1"
+    for _ in 0..<1280 do long = long + "1"
+    assert(lt(p, short, long))
+    assert(lt(p, "9", short))
+
+@test
+the_ducet_has_no_groups_and_ignores_a_reordering()
+    var o = collation_options()
+    o.reorder = rd(["Grek", "digit"])
+    assert(ascending(o, [di, la, gr]))
+    assert_eq(sort_key("a\u{3B1}5", o).view(), sort_key("a\u{3B1}5", collation_options()).view())
+
+@test
+sort_keys_stay_monotone_under_a_reordering()
+    val words = ["", " ", "?", "+", "$", "0", "9", "a", "A", "\u{E1}", "z", "\u{3B1}", "\u{3A9}", "\u{431}",
+        "\u{5D0}", "\u{4E02}", "\u{5B57}", "\u{30AB}", "\u{304B}", ch(0x10330), ch(0xE0080), "\u{FFFD}", "\u{FFFE}",
+        "a b", "a-b", "\u{3B1}a", "a\u{3B1}", "5\u{4E02}"]
+    val lists = buf[Reordering]()
+    lists.push(rd(["Grek", "others", "Latn"]))
+    lists.push(rd(["Hani", "space", "digit"]))
+    lists.push(rd(["Kana", "Cyrl", "symbol", "punct"]))
+    for r in lists
+        for strength in [1u8, 3, 4, Identical]
+            for alt in [NonIgnorable, Shifted]
+                var o = cldr_options()
+                o.reorder = r
+                o.strength = strength
+                o.alternate = alt
+                for a in words
+                    for b in words
+                        val c = compare(a, b, o)
+                        assert_eq(c, compare_keys(sort_key(a, o).view(), sort_key(b, o).view()))
+                        assert_eq(c, -compare(b, a, o))
+
+@test
+tailored_weights_move_with_the_group_of_their_reset()
+    val c = tailor("[reorder Grek]&a < \u{3C9}", Cldr).unwrap()
+    assert(c.compare("\u{3B1}", "a") == -1)
+    assert(c.compare("a", "\u{3C9}") == -1)
+    assert(c.compare("\u{3C9}", "b") == -1)
+    assert(c.compare("5", "\u{3B1}") == -1)
+    assert(c.options.reorder.codes()[0] == "Grek")
+
+@test
+the_rules_reorder_setting_and_the_option_on_a_built_collation()
+    var c = tailor("[reorder Cyrl Grek]", Cldr).unwrap()
+    assert(!c.is_tailored())
+    assert(c.compare(cy, gr) == -1 && c.compare(gr, la) == -1)
+    assert_eq(c.sort_key(cy).view(), sort_key(cy, reordered(["Cyrl", "Grek"])).view())
+    c.options.reorder = no_reordering()
+    assert(c.compare(la, gr) == -1 && c.compare(gr, cy) == -1)
+    c.options.reorder = rd(["Hani"])
+    assert(c.compare(ha, la) == -1)
+
+@test
+an_empty_reorder_setting_or_a_later_one_resets()
+    assert(!tailor("[reorder]", Cldr).unwrap().options.reorder.is_reordered())
+    assert(!tailor("[reorder Grek][reorder others]", Cldr).unwrap().options.reorder.is_reordered())
+    assert(!tailor("[reorder Grek][reorder default]", Cldr).unwrap().options.reorder.is_reordered())
+    val r = tailor_with_imports("[import el][reorder Zzzz]", Cldr, (lang, kind) -> Some("[reorder Grek]&\u{3B1} < x"))
+    val c = r.unwrap()
+    assert(c.compare(la, gr) == -1)
+    assert(c.compare("\u{3B1}", "x") == -1)
+    val g = tailor_with_imports("[import el]", Cldr, (lang, kind) -> Some("[reorder Grek]")).unwrap()
+    assert(g.compare(gr, la) == -1)
+
+@test
+reorder_errors_in_rules_are_reported_at_the_setting()
+    val e = tailor("&a < b\n[reorder Grek Grek]", Cldr).unwrap_err()
+    assert(e.reason == DuplicateReorderCode)
+    assert_eq(e.offset, 7)
+
+/** One xorshift step: a tiny generator, the same sequence on every run. */
+private next_random(x0: u64) -> u64
+    var x = x0
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    x
+
+/** The labels the property test draws from, each with a character of its group; Hira stands
+ * for the Hiragana and Katakana group, whose characters are both in the sample.
+ */
+private val labels = ["space", "punct", "symbol", "currency", "digit", "Latn", "Grek", "Cyrl", "Hebr", "Arab", "Deva",
+    "Hira", "Hani", "Goth", "Ital"]
+
+private struct Sample
+    text: string
+    label: usize
+
+private samples() -> Buf[Sample]
+    val out = buf[Sample]()
+    val chars = [" ", "?", "+", "$", "5", "a", "\u{3B1}", "\u{431}", "\u{5D0}", "\u{628}", "\u{915}", "\u{30AB}",
+        "\u{4E02}", ch(0x10330), ch(0x10308)]
+    for k in 0..<chars.len do out.push(Sample(chars[k], k))
+    out.push(Sample("z", 5))
+    out.push(Sample("\u{3C9}", 6))
+    out.push(Sample("\u{304B}", 11))
+    out.push(Sample("\u{5B57}", 12))
+    out.push(Sample("1", 4))
+    out.push(Sample("!", 1))
+    out.push(Sample("\u{20AC}", 3))
+    out
+
+/** The root primary of a one-character string: its entry's, or its implicit weight's. */
+private first_primary(t: RootTables, s: string) -> u32
+    val cp = code_points(s)[0]
+    val e = t.elements(cp)
+    if e.len() > 0 then primary(e[0]) else primary(t.implicit_elements(cp)[0])
+
+/** The model's place for a sample's group under a list: the special groups not named (0, their
+ * fixed order), the codes before `others` (1, list index), every other group (2, 0, then the root
+ * order), the codes after `others` (3, list index).
+ */
+private model_place(list: Buf[usize], others: usize, label: usize) -> (int, int)
+    for i in 0..<list.len()
+        if list[i] == label then return if i < others then (1, int(i)) else (3, int(i))
+    if label < 5 then (0, int(label)) else (2, 0)
+
+@test
+compare_agrees_with_a_model_of_the_group_order_on_random_lists()
+    val s = samples()
+    var root = cldr_options()
+    root.strength = 1
+    var x = 0x9E3779B97F4A7C15u64
+    val t = root_tables(Cldr)
+
+    for _ in 0..<300
+        // A random list of distinct labels, sometimes with `others` somewhere in it.
+        val pool = buf[usize]()
+        for k in 0..<labels.len do pool.push(k)
+        x = next_random(x)
+        val n = usize(x % 7)
+        val list = buf[usize]()
+        for _ in 0..<n
+            x = next_random(x)
+            list.push(pool.remove(usize(x % u64(pool.len()))))
+        x = next_random(x)
+        val others = if x % 3 == 0 then usize((x >> 8) % u64(n + 1)) else n + 100
+        val codes = buf[string]()
+        for i in 0..<list.len()
+            if i == others then codes.push("others")
+            codes.push(labels[list[i]])
+        if others == list.len() then codes.push("others")
+
+        var o = cldr_options()
+        o.reorder = rd(codes.view())
+        o.strength = 1
+        val r = o.reorder
+        val cut = if others <= list.len() then others else list.len()
+
+        for a in s
+            for b in s
+                val got = compare(a.text, b.text, o)
+                val (ca, ia) = model_place(list, cut, a.label)
+                val (cb, ib) = model_place(list, cut, b.label)
+                val want = if ca != cb then (if ca < cb then -1 else 1) elif ia != ib then (if ia < ib then -1 else 1) else compare(a.text, b.text, root)
+                assert_eq(got, want)
+
+                // The same answer from the moved primaries themselves.
+                val pa = r.remap(first_primary(t, a.text))
+                val pb = r.remap(first_primary(t, b.text))
+                // Han characters share a first implicit primary and differ in the second.
+                if pa != pb then assert_eq(got, if pa < pb then -1 else 1)
+
+@test
+a_reordering_is_a_bijection_that_keeps_each_group_in_order()
+    val t = root_tables(Cldr)
+    val lists = buf[Reordering]()
+    lists.push(rd(["Grek", "others", "Latn"]))
+    lists.push(rd(["digit", "Hani", "space"]))
+    lists.push(rd(["others", "Zyyy", "Kana", "punct"]))
+    for r in lists
+        val seen = buf_filled(0x10000, false)
+        for p in 0x0200u32..<0x10000
+            val q = r.remap(p)
+            assert(q >= 0x0200 && q < 0x10000)
+            assert(!seen[usize(q)])
+            seen[usize(q)] = true
+            if p < 0x0201 || p >= TrailingPrimary then assert_eq(q, p)
+        // Within each group the order is kept.
+        for k in 0..<t.group_start.len
+            val lo = t.group_start[k]
+            val hi = if k + 1 < t.group_start.len then t.group_start[k + 1] else TrailingPrimary
+            for p in lo..<hi
+                if p > lo then assert_eq(r.remap(p), r.remap(p - 1) + 1)
