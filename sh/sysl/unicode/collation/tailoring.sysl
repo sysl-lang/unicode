@@ -348,6 +348,19 @@ private struct Builder
             if v > 0x10FFFF then return err(BadEscape, start)
 
         if n == 0 then return err(BadEscape, start)
+
+        // A lead surrogate escape followed by a trail surrogate escape is the one supplementary
+        // code point the pair spells, as ICU's unescaping reads it.
+        if v >= 0xD800 && v <= 0xDBFF && self.at + 1 < self.cps.len() && self.cps[self.at] == 0x5C && self.cps[self.at + 1] == 0x75
+            var t = 0u32
+            var k = 0usize
+            while k < 4 && self.at + 2 + k < self.cps.len() && hex_value(self.cps[self.at + 2 + k]) >= 0
+                t = t * 16 + u32(hex_value(self.cps[self.at + 2 + k]))
+                k += 1
+            if k == 4 && t >= 0xDC00 && t <= 0xDFFF
+                self.at += 6
+                return Ok(0x10000 + ((v - 0xD800) << 10) + (t - 0xDC00))
+
         Ok(v)
 
     /** A string: literal characters, quoted text and escapes, up to white space or a syntax
@@ -536,8 +549,51 @@ private struct Builder
             val cp = if which == 10 then 0x4E00u32 else 0x10FFFDu32
             push_single(self.tables, cp, out)
         else
-            out.push(self.specials[usize(which)])
+            out.push(self.moved_position(which))
         Ok(out)
+
+    /** A special reset position as the rules so far have moved it (CLDR ticket 6070), after ICU's
+     * `CollationBuilder::getSpecialResetPosition`: `[first …]` is the first node tailored before
+     * the root element at a weaker level, if any; `[last …]` is the last node tailored after it at
+     * the position's level or weaker. Otherwise the root element itself.
+     */
+    private moved_position(*self, which: int) -> u128
+        val root_ce = self.specials[usize(which)]
+        if which <= 1 then return root_ce
+
+        if which == 2
+            // A tailored tertiary node right after [0, 0, 0].
+            val idx = self.node_for_root_ce(0, 3)
+            val n = self.next[usize(idx)]
+            if n != NoNode && self.kind[usize(n)] == KTail && self.strength[usize(n)] == 3 then return temp_ce(n, 3)
+            return root_ce
+
+        if which == 4
+            // The first tailored secondary node after [0, 0, *].
+            var n = self.next[usize(self.node_for_root_ce(0, 2))]
+            while n != NoNode && self.strength[usize(n)] >= 2
+                if self.strength[usize(n)] == 2
+                    if self.kind[usize(n)] != KTail then break
+                    if (self.flags[usize(n)] & 2) != 0 then n = self.next[usize(self.next[usize(n)])]
+                    return temp_ce(n, 2)
+                n = self.next[usize(n)]
+            return root_ce
+
+        val strength: u8 = if which == 3 then 3 elif which == 5 then 2 else 1
+        var idx = self.node_for_root_ce(root_ce, strength)
+
+        if (which & 1) == 0
+            val f = self.flags[usize(idx)]
+            if (f & 3) == 0 then return root_ce
+            if (f & 1) != 0 then idx = self.next[usize(self.next[usize(idx)])]
+            if (self.flags[usize(idx)] & 2) != 0 then idx = self.next[usize(self.next[usize(idx)])]
+            return if self.kind[usize(idx)] == KTail then temp_ce(idx, strength) else root_ce
+
+        loop
+            val n = self.next[usize(idx)]
+            if n == NoNode || self.strength[usize(n)] < strength then break
+            idx = n
+        if self.kind[usize(idx)] == KTail then temp_ce(idx, strength) else root_ce
 
     private setting(*self) -> Result[unit, TailoringError]
         val start = self.offset()
@@ -556,7 +612,7 @@ private struct Builder
             if self.peek() != 0x5D then return err(BadSet, start)
             self.at += 1
             if eq_ascii(key, "suppressContractions")
-                for c in set do self.suppressed.put(c, true)
+                for c in set do self.suppress(c)
             return Ok(())
 
         if words.len() > 0 && self.at > 0 && self.cps[self.at - 1] != 0x5D then return err(BadSetting, start)
@@ -864,7 +920,7 @@ private struct Builder
             if self.strength[usize(idx)] == strength
                 val w = self.weight[usize(idx)]
                 if w == 0 then return err(BeforeIgnorable, at)
-                val below = w - 1
+                val below = self.root_weight_before(self.rces[self.rces.len() - 1], w, strength)
                 val before = self.prev[usize(idx)]
                 var i = before
                 var pw = 0xFFFFFFFFu32
@@ -896,6 +952,29 @@ private struct Builder
         self.rces[self.rces.len() - 1] = temp_ce(idx, strength)
         Ok(())
 
+    /** The root weight just below `w` at `level` (2 or 3) under the stronger weights of root element
+     * `ce`, as ICU's `getSecondaryBefore` and `getTertiaryBefore` find it. Among the ignorables
+     * (primary 0 for level 2, primary and secondary 0 for level 3) the lowest weight has 0 below
+     * it, the zero node of the list; elsewhere, with no lower root weight, it is `w - 1`.
+     */
+    private root_weight_before(self, ce: u128, w: u32, level: u8) -> u32
+        if is_temp(ce) then return w - 1
+        val p = wide_primary(ce) >> 16
+        val s = wide_secondary(ce) >> 16
+        val ignorable = p == 0 && (level == 2 || s == 0)
+        var best = 0u32
+        var found = false
+
+        for x in self.tables.all_elements()
+            if primary(x) != p then continue
+            if level == 3 && secondary(x) != s then continue
+            val v = if level == 2 then secondary(x) else tertiary(x)
+            if v != 0 && v < w && (!found || v > best)
+                best = v
+                found = true
+
+        if found then best elif ignorable then 0 else w - 1
+
     private insert_tailored_after(*self, idx0: u32, strength: u8) -> u32
         var idx = idx0
         if strength >= 2 then idx = self.find_common(idx, 2)
@@ -923,8 +1002,56 @@ private struct Builder
         ces.extend(self.rces.view())
         if ext.len() > 0 then ces.extend(raw_elements(nfd_code_points(ext.view()), self.weigher()).view())
 
-        self.add_entry(nfd_code_points(prefix.view()), nfd_code_points(s.view()), ces)
+        val nfd = nfd_code_points(s.view())
+        self.set_case_bits(nfd, ces)
+        self.add_entry(nfd_code_points(prefix.view()), nfd, ces)
         Ok(())
+
+    /** Gives a tailored string's elements the cases of its root elements, as ICU's
+     * `CollationBuilder::setCaseBits` does: with n primary elements in the tailoring and m in the
+     * string's root mapping, the first n - 1 take the cases of the first n - 1 root primaries and
+     * the last takes the case of the rest, mixed when they differ (lower when m < n leaves it
+     * none). Tertiary ignorables are upper case, everything else lower.
+     */
+    private set_case_bits(self, nfd: Buf[u32], ces: Buf[u128])
+        var tailored = 0usize
+        for ce in ces
+            if ce_strength(ce) == 1 then tailored += 1
+
+        val cases = buf[u32]()
+        var last = CaseLower
+
+        if tailored > 0
+            var seen = 0usize
+            var plain = self.opts
+            plain.numeric = false
+            for ce in raw_elements(nfd, root_weigher(plain))
+                if wide_primary(ce) == 0 then continue
+                seen += 1
+                val c = case_of(ce)
+                if seen < tailored
+                    cases.push(c)
+                elif seen == tailored
+                    last = c
+                elif c != last
+                    last = CaseMixed
+                    break
+            while cases.len() + 1 < tailored do cases.push(CaseLower)
+            if seen < tailored then last = CaseLower
+            cases.push(last)
+
+        var k = 0usize
+        for i in 0..<ces.len()
+            val strength = ce_strength(ces[i])
+            if strength == 1
+                ces[i] = with_case(ces[i], cases[k])
+                k += 1
+            elif strength == 3
+                ces[i] = with_case(ces[i], CaseUpper)
+            elif strength == 2
+                ces[i] = with_case(ces[i], CaseLower)
+            else
+                ces[i] = ces[i] & ~CaseMask
 
     /** Maps `prefix|cps` to `ces`, first giving a new starter its root mappings. */
     private add_entry(*self, prefix: Buf[u32], cps: Buf[u32], ces: Buf[u128])
@@ -946,6 +1073,56 @@ private struct Builder
         val head = self.tail.starts.get(starter).unwrap_or(NoEntry)
         self.tail.entries.push(TailEntry(prefix, cps, ces, head))
         self.tail.starts.put(starter, u32(self.tail.entries.len() - 1))
+
+    /** `[suppressContractions]` for one character, applied where the setting stands, as ICU's
+     * `CollationDataBuilder::suppressContractions` does: every context-sensitive mapping of `c`
+     * made so far, tailored or from the root, is dropped and only its own mapping stays; rules after
+     * the setting may add new ones. A root contraction `s c` whose elements begin with those of `s`
+     * alone is the root's prefix mapping `s|c` (ICU's FractionalUCA writes it so), and is dropped too.
+     */
+    private suppress(*self, c: u32)
+        self.suppressed.put(c, true)
+
+        if self.tail.starts.has(c)
+            self.keep_entries(c, NoEntry)
+        else
+            self.start_starter(c)
+
+        for s in 0u32..<0x110000
+            if s == c || !self.tables.is_contraction_starter(s) then continue
+            val pair = buf[u32]()
+            pair.push(s)
+            pair.push(c)
+            val full = self.tables.entry(pair.view())
+            if full.is_none() then continue
+            val own = self.tables.elements(s)
+            val ces = full.unwrap()
+            if own.len() == 0 || ces.len() <= own.len() || !same_prefix(ces, own, own.len()) then continue
+            if !self.tail.starts.has(s) then self.start_starter(s)
+            self.keep_entries(s, c)
+
+    /** Drops mappings of starter `s`: with `second == NoEntry`, every one but its own context-free
+     * single mapping; otherwise only the context-free mapping of `s second`.
+     */
+    private keep_entries(*self, s: u32, second: u32)
+        val kept = buf[u32]()
+        var e = self.tail.starts.get(s).unwrap()
+
+        while e != NoEntry
+            val x = self.tail.entries[usize(e)]
+            val drop = if second == NoEntry then x.prefix.len() > 0 || x.cps.len() > 1 else x.prefix.len() == 0 && x.cps.len() == 2 && x.cps[1] == second
+            if !drop then kept.push(e)
+            e = x.next
+
+        var next = NoEntry
+        var k = kept.len()
+        while k > 0
+            k -= 1
+            val x = self.tail.entries[usize(kept[k])]
+            self.tail.entries[usize(kept[k])] = TailEntry(x.prefix, x.cps, x.ces, next)
+            next = kept[k]
+
+        self.tail.starts.put(s, next)
 
     /** A starter's own root mapping and, unless suppressed, its root contractions. */
     private start_starter(*self, cp: u32)
@@ -988,7 +1165,7 @@ private struct Builder
         p != 0 && (p >> 16) >= self.tables.variable_low && (p >> 16) <= self.tables.variable_high
 
     /** Gives every node of one list its wide element. */
-    private assign(*self, head: u32) -> Result[unit, TailoringError]
+    private assign(*self, head: u32, boundaries: (u32, u32)) -> Result[unit, TailoringError]
         var cur = [self.weight[usize(head)] << 16, Common2 << 16, Common3 << 16, 0u32]
         var seen = [true, false, false, false]
         var i = self.next[usize(head)]
@@ -999,6 +1176,11 @@ private struct Builder
 
             if k == KTail
                 if n == 1 && cur[0] == 0 then return err(PrimaryAfterIgnorable, 0)
+                // A node tailored after the zero weight of an ignorable starts at the boundary
+                // above every weight its level has on stronger elements (ICU's secondary and
+                // tertiary CE boundaries), so it sorts after their tailorings too.
+                if n == 2 && cur[0] == 0 && cur[1] == 0 then cur[1] = boundaries.0
+                if n == 3 && cur[0] == 0 && cur[1] == 0 && cur[2] == 0 then cur[2] = boundaries.1
                 if n < 4 && cur[n - 1] == 0 then cur[n - 1] = 1 << 16
                 if (cur[n - 1] & 0xFFFF) == 0xFFFF then return err(GapOverflow, 0)
                 cur[n - 1] += 1
@@ -1037,8 +1219,9 @@ private struct Builder
     private finish(*self) -> Result[Collation, TailoringError]
         var tailored = false
 
+        val boundaries = ce_boundaries(self.tables)
         for h in self.heads
-            self.assign(h)?
+            self.assign(h, boundaries)?
 
         for k in self.kind
             if k == KTail then tailored = true
@@ -1046,12 +1229,27 @@ private struct Builder
         for e in 0..<self.tail.entries.len()
             val x = self.tail.entries[e]
             val ces = buf[u128]()
-            for ce in x.ces do ces.push(if is_temp(ce) then self.node_ce[usize(temp_index(ce))] else ce)
+            for ce in x.ces do ces.push(if is_temp(ce) then self.node_ce[usize(temp_index(ce))] | (ce & CaseMask) else ce)
             self.tail.entries[e] = TailEntry(x.prefix, x.cps, ces, x.next)
 
         val custom = self.custom_variable || tailored
         val top = if self.custom_variable then self.variable_top else (self.tables.variable_high << 16) | 0xFFFF
         Ok(Collation(self.opts, self.tail, tailored, self.quaternary, custom, top))
+
+/** The wide secondary and tertiary CE boundaries: the middle of the sub-weight range above the
+ * highest secondary any element with a primary has, and above the highest tertiary any element
+ * with a primary or secondary has. Tailored secondary and tertiary ignorables start there, above
+ * every weight tailored after a root weight of a stronger element.
+ */
+private ce_boundaries(t: RootTables) -> (u32, u32)
+    var sec = Common2
+    var ter = Common3
+
+    for ce in t.all_elements()
+        if primary(ce) != 0 && secondary(ce) > sec then sec = secondary(ce)
+        if (primary(ce) != 0 || secondary(ce) != 0) && tertiary(ce) > ter then ter = tertiary(ce)
+
+    ((sec << 16) | 0x8000, (ter << 16) | 0x8000)
 
 /** The elements of the special reset positions, in the order `[first tertiary ignorable]`,
  * `[last tertiary ignorable]`, secondary ignorable, primary ignorable, variable, regular, implicit
@@ -1097,9 +1295,11 @@ private special_elements(t: RootTables) -> Buf[u128]
             if p < trail_lo then trail_lo = p
             if p > trail_hi then trail_hi = p
 
+    // A root with no tertiary ignorables gets ICU's constructed one: a tertiary weight just above
+    // every tertiary of the other elements, at the tertiary CE boundary.
     if ter_lo == 0xFFFFFFFF
-        ter_lo = Common3
-        ter_hi = Common3
+        ter_lo = (ce_boundaries(t).1 >> 16) + 1
+        ter_hi = ter_lo
     if trail_lo == 0xFFFFFFFF
         trail_lo = 0xFFFD
         trail_hi = 0xFFFD

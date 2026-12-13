@@ -29,8 +29,13 @@ private unescape(s: string) -> Buf[u32]
             if n > 0
                 var v = 0u32
                 for j in 0..<n do v = v * 16 + u32(hexd(raw[i + 2 + j]))
-                out.push(v)
                 i += 2 + n
+                // The test strings are UTF-16: an escaped surrogate pair is one code point.
+                val last = out.len()
+                if last > 0 && v >= 0xDC00 && v <= 0xDFFF && out[last - 1] >= 0xD800 && out[last - 1] <= 0xDBFF
+                    out[last - 1] = 0x10000 + ((out[last - 1] - 0xD800) << 10) + (v - 0xDC00)
+                else
+                    out.push(v)
                 continue
             out.push(k)
             i += 2
@@ -181,15 +186,12 @@ icu_collationtest_rules_blocks()
     val c = run_icu(text)
     println("collationtest.txt: passed", c.passed, "failed", c.failed, "refused", c.refused, "locale", c.locale,
         "reorder", c.reorder, "import", c.import_data, "maxVariable", c.max_variable)
-    assert_eq(c.passed, 805)
-    assert_eq(c.refused, 1)
+    assert_eq(c.passed, 846)
+    assert_eq(c.refused, 0)
     assert_eq(c.locale, 343)
     assert_eq(c.reorder, 36)
     assert_eq(c.import_data, 14)
     assert_eq(c.max_variable, 5)
-    // TODO: bring to 0 when the known gaps are closed: ICU's case bits on tailored elements (10
-    // lines), U+FFFE as a merge separator at the identical and backwards-secondary levels (8),
-    // special reset positions moved by earlier rules (25), suppressContractions (4), the
-    // JavaStyleRule first-primary-ignorable shift (2), and one line each of the secondary and
-    // tertiary tailoring-gap tests.
-    assert_eq(c.failed, 51)
+    // TODO: bring to 0 when the known gaps are closed: the [first variable] and [first regular]
+    // group-boundary positions of ICU's root (10 lines), and ſ's secondary in ICU's root.
+    assert_eq(c.failed, 11)

@@ -75,10 +75,47 @@ private is_upper_tertiary(t: u32) -> bool = t match
     0x08 | 0x09 | 0x0A | 0x0B | 0x0C | 0x0E | 0x11 | 0x12 | 0x1D -> true
     _ -> false
 
-/** The case rank of tertiary weight `t` under `case_first`: 1 sorts before 2. */
-private case_rank(t: u32, first: CaseFirst) -> u128
-    val upper = is_upper_tertiary(t)
-    if first == Upper then (if upper then 1 else 2) else (if upper then 2 else 1)
+/** The three cases an element can have, as ICU's case bits name them: lower or uncased, mixed (a
+ * tailored element standing for upper- and lower-case letters together), and upper.
+ */
+private[collation] const CaseLower: u32 = 0
+private[collation] const CaseMixed: u32 = 1
+private[collation] const CaseUpper: u32 = 2
+
+/** The bits of a wide element holding an explicit case, `case + 1`; 0 means the case follows from
+ * the weights, as it does for every root element.
+ */
+private[collation] const CaseMask: u128 = 0x300
+
+/** A wide element with its explicit case set to `c`. */
+private[collation] with_case(ce: u128, c: u32) -> u128 = (ce & ~CaseMask) | (u128(c + 1) << 8)
+
+/** The case of a wide element: its explicit case if it has one; otherwise upper for a primary
+ * element whose tertiary is an upper-case one, upper for a tertiary ignorable (as LDML requires of
+ * tertiary elements), and lower for anything else.
+ */
+private[collation] case_of(ce: u128) -> u32
+    val explicit = u32((ce & CaseMask) >> 8)
+    if explicit != 0 then return explicit - 1
+    val p = wide_primary(ce)
+    val s = wide_secondary(ce)
+    val t = wide_tertiary(ce)
+    if p != 0 then return if is_upper_tertiary(t >> 16) then CaseUpper else CaseLower
+    if s == 0 && t != 0 then CaseUpper else CaseLower
+
+/** The case rank placed above a tertiary weight under `case_first` (ICU's tertiary case bits):
+ * lower first ranks lower, mixed, upper as 1, 2, 3; upper first ranks a primary element's upper,
+ * mixed, lower as 0, 1, 3, and leaves secondary and tertiary ignorables at 1, 2, 3, so a tertiary
+ * ignorable sorts with the lower-case letters, after them by its tertiary weight.
+ */
+private[collation] tertiary_case_rank(c: u32, has_primary: bool, first: CaseFirst) -> u128
+    if first == Upper && has_primary then return if c == CaseUpper then 0 elif c == CaseMixed then 1 else 3
+    u128(c + 1)
+
+/** The case level's weight of a primary element: lower, mixed, upper as 1, 2, 3, reversed when
+ * upper case sorts first.
+ */
+private[collation] case_level_weight(c: u32, first: CaseFirst) -> u128 = if first == Upper then u128(3 - c) else u128(c + 1)
 
 /** A wide element from its four weights and the variable flag. */
 private[collation] wide_element(p: u32, s: u32, t: u32, q: u32, variable: bool) -> u128 =
@@ -126,12 +163,44 @@ private levels(w: Weigher) -> Buf[u8]
     if opts.strength >= Identical then lv.push(6)
     lv
 
-/** The identical level's two units for one NFD code point: `(cp >> 15) + 1` and
- * `(cp & 0x7FFF) | 0x8000`, both non-zero and in code point order.
+/** U+FFFE, the merge separator: a string joining several fields with it sorts field by field, every
+ * difference in an earlier field outranking any in a later one, at every level.
+ */
+private[collation] const MergeSeparator: u32 = 0xFFFE
+
+/** The root part of the merge separator's primary, the lowest primary of either root. */
+private[collation] const MergeSeparatorPrimary: u32 = 0x0200
+
+/** The weight the merge separator writes at a backwards level 2: below every secondary weight. */
+private const MergeSeparatorSecondary: u32 = 0x00010000
+
+/** The identical level's units for one NFD code point: the merge separator is the single unit 1,
+ * below every other code point (U+0000 included); any other code point is the two units
+ * `(cp >> 15) + 2` and `(cp & 0x7FFF) | 0x8000`, both non-zero and in code point order.
  */
 private identical_units(out: Buf[u32], cp: u32)
-    out.push((cp >> 15) + 1)
+    if cp == MergeSeparator
+        out.push(1)
+        return
+    out.push((cp >> 15) + 2)
     out.push((cp & 0x7FFF) | 0x8000)
+
+/** A code point's rank at the identical level: the merge separator first, then code point order. */
+private identical_rank(cp: u32) -> u32 = if cp == MergeSeparator then 0 else cp + 1
+
+/** The identical level of two NFD sequences: code point order, the merge separator lowest. */
+private compare_identical(a: Buf[u32], b: Buf[u32]) -> int
+    val n = if a.len() < b.len() then a.len() else b.len()
+
+    for i in 0..<n
+        val x = identical_rank(a[i])
+        val y = identical_rank(b[i])
+        if x != y then return if x < y then -1 else 1
+
+    if a.len() == b.len() then 0 else if a.len() < b.len() then -1 else 1
+
+/** Whether a weighed element's primary is the merge separator's (or one below it). */
+private is_separator_primary(p: u32) -> bool = p != 0 && (p >> 16) <= MergeSeparatorPrimary
 
 /** One level's weight of a weighed element: `w1 | w2 << 32 | w3 << 64 | wc << 88 | w4 << 96`. */
 private level_of(w: u128, level: u8) -> u32 = level match
@@ -194,9 +263,11 @@ private struct CeCursor
         val q = if t == 0 then 0u32 elif shifting then (if p != 0 && (p >> 16) < low then 0x10000u32 else top) elif self.w.quaternary then top else 0u32
         var w3 = u128(t)
 
-        if t != 0 && opts.case_first != Off then w3 |= case_rank(t >> 16, opts.case_first) << 21
+        val c = case_of(ce)
 
-        val wc = if p != 0 && opts.case_level then case_rank(t >> 16, opts.case_first) else 0
+        if t != 0 && opts.case_first != Off then w3 |= tertiary_case_rank(c, p != 0, opts.case_first) << 22
+
+        val wc = if p != 0 && opts.case_level then case_level_weight(c, opts.case_first) else 0
 
         u128(p) | (u128(s) << 32) | (w3 << 64) | (wc << 88) | (u128(q) << 96)
 
@@ -377,28 +448,40 @@ private[collation] raw_elements(nfd: Buf[u32], w: Weigher) -> Buf[u128]
 
     out
 
-/** One level's non-zero weights of a whole NFD sequence, reversed for a backwards level 2 and
- * trimmed of trailing 0xFFFF for a shift-trimmed level 4.
+/** Reverses `out[lo..<hi]` in place. */
+private reverse_range(out: Buf[u32], lo0: usize, hi0: usize)
+    var lo = lo0
+    var hi = hi0
+    while lo + 1 < hi
+        hi -= 1
+        val x = out[lo]
+        out[lo] = out[hi]
+        out[hi] = x
+        lo += 1
+
+/** One level's non-zero weights of a whole NFD sequence, trimmed of trailing 0xFFFF for a
+ * shift-trimmed level 4. A backwards level 2 is reversed within each field the merge separator
+ * delimits, and the separator itself weighs below every secondary weight there.
  */
 private level_weights(nfd: Buf[u32], level: u8, w: Weigher) -> Buf[u32]
     var cur = cursor(nfd, w)
     val out = buf[u32]()
+    val backwards = level == 2 && w.opts.backwards_secondary
+    var segment = 0usize
 
     loop
         val x = cur.next()
         if x == 0 then break
         val v = level_of(x, level)
-        if v != 0 then out.push(v)
 
-    if level == 2 && w.opts.backwards_secondary
-        var lo = 0usize
-        var hi = out.len()
-        while lo + 1 < hi
-            hi -= 1
-            val x = out[lo]
-            out[lo] = out[hi]
-            out[hi] = x
-            lo += 1
+        if backwards && is_separator_primary(level_of(x, 1))
+            reverse_range(out, segment, out.len())
+            out.push(MergeSeparatorSecondary)
+            segment = out.len()
+        elif v != 0
+            out.push(v)
+
+    if backwards then reverse_range(out, segment, out.len())
 
     if level == 4 && w.opts.alternate == ShiftTrimmed
         while out.len() > 0 && (out[out.len() - 1] >> 16) == 0xFFFF do out.truncate(out.len() - 1)
@@ -493,7 +576,7 @@ private[collation] weigher_compare(a: []const u32, b: []const u32, w: Weigher) -
     val nb = nfd_code_points(b)
 
     for l in levels(w)
-        if l == 6 then return compare_lists(na, nb)
+        if l == 6 then return compare_identical(na, nb)
 
         val whole = (l == 2 && w.opts.backwards_secondary) || (l == 4 && w.opts.alternate == ShiftTrimmed)
         val c = if whole then compare_lists(level_weights(na, l, w), level_weights(nb, l, w)) else compare_level(na, nb, l, w)

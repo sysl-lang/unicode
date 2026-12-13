@@ -384,13 +384,52 @@ the_identical_level_breaks_ties_by_code_point()
 the_identical_level_key_ends_with_the_code_points()
     var id = at(1)
     id.strength = Identical
-    // Every level up to 3, then U+0061 as (0 + 1, 0x61 | 0x8000).
+    // Every level up to 3, then U+0061 as (0 + 2, 0x61 | 0x8000).
     val u = units("a", id)
-    assert_eq(u[u.len() - 2], 1u32)
+    assert_eq(u[u.len() - 2], 2u32)
     assert_eq(u[u.len() - 1], 0x8061u32)
     val v = units("\u{10FFFF}", id)
-    assert_eq(v[v.len() - 2], 0x22u32)
+    assert_eq(v[v.len() - 2], 0x23u32)
     assert_eq(v[v.len() - 1], 0xFFFFu32)
+    // The merge separator is the single unit 1.
+    val m = units("\u{FFFE}", id)
+    assert_eq(m[m.len() - 1], 1u32)
+    assert_eq(m[m.len() - 2], 0u32)
+
+@test
+the_merge_separator_sorts_below_every_code_point_at_the_identical_level()
+    for root in [Ducet, Cldr]
+        var id = if root == Ducet then collation_options() else cldr_options()
+        id.strength = Identical
+        // Completely ignorable controls tie on every level; their code points meet U+FFFE.
+        orders("\u{FFFE}\u{1}", "\u{1}\u{FFFE}", id, -1)
+        orders("\u{1}\u{FFFE}\u{2}", "\u{1}\u{2}\u{FFFE}", id, -1)
+        orders("\u{0}\u{FFFE}\u{0}", "\u{0}\u{0}\u{FFFE}", id, -1)
+        orders("\u{FFFE}", "\u{FFFE}", id, 0)
+        // Below the identical level the controls are ignored and the strings tie.
+        var tert = id
+        tert.strength = 3
+        orders("\u{0}\u{FFFE}\u{0}", "\u{0}\u{0}\u{FFFE}", tert, 0)
+        // U+FFFF is not a separator: it stays above everything.
+        orders("\u{1}\u{FFFF}", "\u{1}\u{FFFE}", id, 1)
+
+@test
+a_backwards_secondary_is_reversed_within_each_merged_field()
+    for root in [Ducet, Cldr]
+        var fr = if root == Ducet then collation_options() else cldr_options()
+        fr.backwards_secondary = true
+        // A difference in the first field outranks any in the second.
+        orders("cote\u{FFFE}c\u{F4}t\u{E9}", "c\u{F4}te\u{FFFE}cot\u{E9}", fr, -1)
+        orders("c\u{F4}te\u{FFFE}cot\u{E9}", "cot\u{E9}\u{FFFE}c\u{F4}te", fr, -1)
+        orders("cot\u{E9}\u{FFFE}c\u{F4}te", "c\u{F4}t\u{E9}\u{FFFE}cote", fr, -1)
+        // Within one field the order stays French: the last accent decides.
+        orders("c\u{F4}te", "cot\u{E9}", fr, -1)
+        // A shorter first field sorts first, whatever follows the separator.
+        orders("co\u{FFFE}t\u{E9}", "cot\u{FFFE}e", fr, -1)
+        // Without the separator, the same letters compare French over the whole string.
+        orders("cotec\u{F4}t\u{E9}", "c\u{F4}tecot\u{E9}", fr, 1)
+        // Two separators: three fields, each reversed on its own.
+        orders("a\u{FFFE}\u{E0}\u{FFFE}a", "a\u{FFFE}a\u{FFFE}\u{E0}", fr, 1)
 
 @test
 the_cldr_root_keeps_symbols_non_variable()
