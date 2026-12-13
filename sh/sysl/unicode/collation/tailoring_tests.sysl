@@ -1,0 +1,198 @@
+module sh.sysl.unicode.collation
+@tests
+
+import sysl.buf.{Buf, buf}
+
+// The tailoring engine by hand: each rule construct, each error reason with its offset, and the
+// edge cases — empty rules, unknown characters, contractions, re-tailoring, cycles, long
+// expansions and a long chain after one anchor.
+
+private ok(rules: string) -> Collation = tailor(rules, Cldr).unwrap()
+
+private reason_of(rules: string) -> TailoringReason = tailor(rules, Cldr).unwrap_err().reason
+
+private offset_of(rules: string) -> usize = tailor(rules, Cldr).unwrap_err().offset
+
+private ch(cp: u32) -> string = to_string(one_cp(cp))
+
+private lt(c: Collation, a: string, b: string) -> bool = c.compare(a, b) == -1 && compare_keys(c.sort_key(a).view(), c.sort_key(b).view()) == -1
+
+@test
+empty_rules_give_the_root_keys()
+    val c = ok("")
+    assert(!c.is_tailored())
+    for s in ["a", "Ä", "côté", "x y"]
+        assert_eq(c.sort_key(s).view(), sort_key(s, cldr_options()).view())
+
+@test
+comments_and_white_space_alone_tailor_nothing()
+    assert(!ok("  # nothing here\n\t").is_tailored())
+
+@test
+a_primary_relation_sorts_after_its_reset()
+    val c = ok("&a < z")
+    assert(lt(c, "a", "z"))
+    assert(lt(c, "z", "b"))
+
+@test
+each_strength_differs_at_its_level()
+    var c = ok("&a << x <<< y = w")
+    assert(lt(c, "a", "x"))
+    assert(lt(c, "x", "y"))
+    assert_eq(c.compare("y", "w"), 0)
+    c.options.strength = 1
+    assert_eq(c.compare("a", "y"), 0)
+    c.options.strength = 2
+    assert_eq(c.compare("x", "y"), 0)
+
+@test
+a_quaternary_relation_shows_at_strength_four()
+    var c = ok("&a <<<< q")
+    assert_eq(c.compare("a", "q"), 0)
+    c.options.strength = 4
+    assert(lt(c, "a", "q"))
+
+@test
+starred_relations_and_ranges()
+    val c = ok("&a <* xyz &b <<<* p-r")
+    assert(lt(c, "a", "x"))
+    assert(lt(c, "x", "y"))
+    assert(lt(c, "y", "z"))
+    assert(lt(c, "z", "b"))
+    assert(lt(c, "b", "p"))
+    assert(lt(c, "q", "r"))
+
+@test
+before_one_places_below_the_reset()
+    val c = ok("&[before 1]b < p")
+    assert(lt(c, "a", "p"))
+    assert(lt(c, "p", "b"))
+
+@test
+before_two_and_three()
+    val c = ok("&[before 2]b << p &[before 3]d <<< q")
+    assert(lt(c, "a", "p"))
+    assert(lt(c, "p", "b"))
+    assert(lt(c, "q", "d"))
+    assert(lt(c, "c", "q"))
+
+@test
+an_expansion_appends_its_elements()
+    val c = ok("&a < x / e")
+    val plain = ok("&a < x")
+    assert(lt(c, "az", "x"))
+    assert(lt(c, "x", "b"))
+    assert_eq(c.sort_key("x").len(), plain.sort_key("x").len() + 12)
+
+@test
+a_prefix_context_applies_only_after_its_prefix()
+    val c = ok("&a < k | x")
+    assert(lt(c, "kx", "kb"))
+    assert(lt(c, "x", "y"))
+
+@test
+a_contraction_is_one_unit()
+    val c = ok("&c < ch")
+    assert(lt(c, "cz", "ch"))
+    assert(lt(c, "ch", "d"))
+
+@test
+a_reset_to_a_contraction_follows_it()
+    val c = ok("&c < ch &ch < x")
+    assert(lt(c, "ch", "x"))
+    assert(lt(c, "x", "d"))
+
+@test
+quotes_and_escapes_are_literal()
+    val c = ok("&a < '_' < \\u0062\\x{63}")
+    assert(lt(c, "a", "_"))
+    assert(lt(c, "_", "bc"))
+
+@test
+settings_set_the_options()
+    val c = ok("[strength 2][alternate shifted][backwards 2][caseLevel on][caseFirst upper][numericOrdering on][normalization on]")
+    assert_eq(c.options.strength, 2)
+    assert(c.options.alternate == Shifted)
+    assert(c.options.backwards_secondary)
+    assert(c.options.case_level)
+    assert(c.options.case_first == Upper)
+    assert(c.options.numeric)
+    assert(ok("@").options.backwards_secondary)
+
+@test
+suppress_contractions_and_optimize_read_sets()
+    ok("[suppressContractions [a-c\\u0400]][optimize [[x][y-z]]]")
+
+@test
+an_import_reads_the_resolvers_rules()
+    val c = tailor_with_imports("[import xx-u-co-test]", Cldr, (lang, kind) -> if lang == "xx" && kind == "test" then Some("&a < z") else None).unwrap()
+    assert(lt(c, "z", "b"))
+
+@test
+re_tailoring_a_character_keeps_the_last_rule()
+    val c = ok("&a < x &b < x")
+    assert(lt(c, "b", "x"))
+    assert(lt(c, "x", "c"))
+
+@test
+a_cycle_of_resets_terminates()
+    val c = ok("&a < b &b < a")
+    assert(lt(c, "b", "a"))
+
+@test
+a_reset_to_an_unknown_character_uses_its_implicit_weight()
+    val c = ok("&\\u4E00 < x")
+    assert(lt(c, ch(0x4E00), "x"))
+    assert(lt(c, "x", ch(0x4E01)))
+
+@test
+a_long_expansion_is_kept_whole()
+    val c = ok("&a < x / bcdefghijklmnopqrstuvwxyzbcdefghijklmnopqrstuvwxyz")
+    assert(lt(c, "x", "y"))
+
+@test
+fifty_thousand_code_points_after_one_anchor()
+    var b = buf[u32]()
+    for cp in 0x20000u32..<0x20000u32 + 50000 do b.push(cp)
+    val c = ok("&a <*" + to_string(b))
+    assert(lt(c, "a", ch(0x20000)))
+    assert(lt(c, ch(0x20000), ch(0x20001)))
+    assert(lt(c, ch(0x20000 + 25000), ch(0x20000 + 25001)))
+    assert(lt(c, ch(0x20000 + 49999), "b"))
+
+@test
+every_error_reason_and_its_offset()
+    assert(reason_of("a") == ExpectedReset)
+    assert_eq(offset_of("a"), 0)
+    assert(reason_of("&a") == MissingRelation)
+    assert(reason_of("&a <") == MissingString)
+    assert_eq(offset_of("&a < 'x"), 5)
+    assert(reason_of("&a < 'x") == UnterminatedQuote)
+    assert(reason_of("&a < \\u12") == BadEscape)
+    assert(reason_of("&a < \\uFFFE") == BadCharacter)
+    assert(reason_of("&a <* \\u0301") == BadStarred)
+    assert(reason_of("&a <* c-b") == BadStarred)
+    assert(reason_of("&[first nothing] < x") == BadPosition)
+    assert(reason_of("[colour red]") == BadSetting)
+    assert(reason_of("[strength 7]") == BadSettingValue)
+    assert(reason_of("&[before 2]b < x") == BeforeMismatch)
+    assert(reason_of("&[before 1][first tertiary ignorable] < x") == BeforeIgnorable)
+    assert(reason_of("&\\u0000 < x") == PrimaryAfterIgnorable)
+    assert(reason_of("&[first tertiary ignorable] <<<< x") == QuaternaryAfterIgnorable)
+    assert(reason_of("&a < \\u0301|x") == BadPrefix)
+    assert(reason_of("[suppressContractions [:Latn:]]") == BadSet)
+    assert(reason_of("[import de]") == ImportUnresolved)
+    assert(reason_of("[reorder Grek]") == ReorderUnsupported)
+    assert(reason_of("&\\U000E0080 < x") == UnassignedReset)
+    assert_eq(offset_of("&a < x\n&b < 'y"), 12)
+
+@test
+an_import_cycle_is_refused()
+    val r = tailor_with_imports("[import xx]", Cldr, (lang, kind) -> Some("[import xx]"))
+    assert(r.unwrap_err().reason == ImportTooDeep)
+
+@test
+too_many_tailorings_between_two_weights_overflow()
+    var b = buf[u32]()
+    for cp in 0x30000u32..<0x30000u32 + 65600 do b.push(cp)
+    assert(reason_of("&a <*" + to_string(b)) == GapOverflow)

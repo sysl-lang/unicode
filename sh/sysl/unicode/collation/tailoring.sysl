@@ -1,0 +1,1122 @@
+module sh.sysl.unicode.collation
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.text.from_utf8
+import sh.sysl.unicode.collation.data.*
+import sh.sysl.unicode.normalization.{combining_class, nfd_code_points}
+
+// Collation tailoring (UTS #35 Part 5): LDML collation rules parsed and applied to a root.
+//
+// Rules are applied in order, as ICU's CollationBuilder applies them. Each root primary weight
+// heads a list of nodes; a reset finds (or inserts) the node of its position, and a relation of
+// strength n inserts a tailored node after it, past any nodes of weaker strength already there.
+// When every rule is in, one walk down each list gives each tailored node its weights: a tailored
+// node of strength n takes the previous weight of level n plus one sub-weight, the common weight at
+// each weaker level, and the stronger weights of what it follows. A `[before n]` reset lands on a
+// node placed just below the target's weight at level n.
+//
+// Strings are mapped as their NFD, so canonically equivalent strings are tailored together; a
+// tailored starter carries its root contractions along unless `[suppressContractions]` names it.
+
+/** Why a rule string was refused. The names are stable; the offset that goes with one is in bytes. */
+enum TailoringReason
+    /** Something other than a reset (`&`), a setting (`[`), a comment or `@` where a rule begins. */
+    ExpectedReset
+    /** A reset with no relation after it. */
+    MissingRelation
+    /** A reset or relation with no string, or a string ending in a stray syntax character. */
+    MissingString
+    /** A quoted literal with no closing apostrophe. */
+    UnterminatedQuote
+    /** A malformed `\u`, `\U` or `\x` escape, or a backslash at the end of the rules. */
+    BadEscape
+    /** A lone surrogate, U+FFFD, U+FFFE or U+FFFF in a string. */
+    BadCharacter
+    /** A starred relation whose characters are not NFD-inert, or a malformed range. */
+    BadStarred
+    /** An unknown special reset position (`[first …]`, `[last …]`). */
+    BadPosition
+    /** An unknown setting. */
+    BadSetting
+    /** A known setting with a value it does not take. */
+    BadSettingValue
+    /** A `[before n]` reset whose first relation is not of strength n, or a later one stronger. */
+    BeforeMismatch
+    /** A `[before n]` reset on an element that has no weight at level n. */
+    BeforeIgnorable
+    /** A primary relation after a reset to an ignorable. */
+    PrimaryAfterIgnorable
+    /** A quaternary relation after a reset to a completely ignorable element. */
+    QuaternaryAfterIgnorable
+    /** A `prefix|string` whose prefix or string begins with a combining mark. */
+    BadPrefix
+    /** More tailored weights between two root weights than the sub-weights have room for. */
+    GapOverflow
+    /** A set (`[suppressContractions [...]]`) this parser cannot read: properties and negation. */
+    BadSet
+    /** An `[import]` the resolver has no rules for. */
+    ImportUnresolved
+    /** `[import]`s nested more than eight deep, as an import cycle makes them. */
+    ImportTooDeep
+    /** `[reorder]`: script reordering is not implemented. */
+    ReorderUnsupported
+    /** A reset to an unassigned code point, whose implicit weight has no room after it. */
+    UnassignedReset
+
+/** A refused rule string: why, and the byte offset in the rules where it was noticed. An error
+ * inside imported rules is reported at the offset of the `[import]`.
+ */
+struct TailoringError
+    reason: TailoringReason
+    offset: usize
+
+private[collation] const NoEntry: u32 = 0xFFFFFFFF
+private const NoNode: u32 = 0xFFFFFFFF
+
+/** One tailored mapping: a prefix context, the NFD code points, and their wide elements. */
+private[collation] struct TailEntry
+    prefix: Buf[u32]
+    cps: Buf[u32]
+    ces: Buf[u128]
+    next: u32
+
+/** A tailoring's mappings, chained per starting code point. */
+private[collation] struct TailTable
+    starts: Map[u32, u32]
+    entries: Buf[TailEntry]
+
+    /** The entry with `from`'s prefix whose code points are `from`'s followed by `cp`, or NoEntry. */
+    extension(self, head: u32, from: u32, cp: u32) -> u32
+        val f = self.entries[usize(from)]
+        val n = f.cps.len()
+        var e = head
+
+        while e != NoEntry
+            val x = self.entries[usize(e)]
+            if x.cps.len() == n + 1 && x.cps[n] == cp && same_prefix(x.cps, f.cps, n) && same_list(x.prefix, f.prefix) then return e
+            e = x.next
+
+        NoEntry
+
+private same_prefix(a: Buf[u32], b: Buf[u32], n: usize) -> bool
+    for i in 0..<n
+        if a[i] != b[i] then return false
+    true
+
+private same_list(a: Buf[u32], b: Buf[u32]) -> bool = a.len() == b.len() && same_prefix(a, b, a.len())
+
+private[collation] empty_tail() -> TailTable = TailTable(map(), buf[TailEntry]())
+
+/** A collation built from rules: the tailored mappings over a root, and the settings the rules
+ * chose. `options` may be changed after building; the mappings stay.
+ */
+struct Collation
+    options: CollationOptions
+    private tail: TailTable
+    private wide: bool
+    private quaternary: bool
+    private custom_variable: bool
+    private variable_top: u32
+
+    private weigher(self) -> Weigher =
+        Weigher(self.options, root_tables(self.options.root), self.tail, self.tail.entries.len() > 0, self.wide,
+            self.quaternary, self.custom_variable, self.variable_top)
+
+    /** Whether the rules tailored anything; with nothing tailored, keys are the root's keys. */
+    is_tailored(self) -> bool = self.wide
+
+    /** The sort key of a code point sequence. */
+    sort_key_code_points(self, cps: []const u32) -> Buf[u8] = weigher_key(cps, self.weigher())
+
+    /** The sort key of `s`; `memcmp` order of two keys of one collation is `compare`'s order. */
+    sort_key(self, s: string) -> Buf[u8] = weigher_key(code_points(s).view(), self.weigher())
+
+    /** -1, 0 or 1 as the collation orders two code point sequences. */
+    compare_code_points(self, a: []const u32, b: []const u32) -> int = weigher_compare(a, b, self.weigher())
+
+    /** -1, 0 or 1 as the collation orders two strings. */
+    compare(self, a: string, b: string) -> int = weigher_compare(code_points(a).view(), code_points(b).view(), self.weigher())
+
+/** Builds a collation from LDML rules over a root. An `[import]` is refused with
+ * `ImportUnresolved`; `tailor_with_imports` takes a resolver for them.
+ */
+tailor(rules: string, root: Root) -> Result[Collation, TailoringError] =
+    tailor_with_imports(rules, root, (lang, kind) -> no_import(lang, kind))
+
+private no_import(lang: string, kind: string) -> Option[string] = None
+
+/** Builds a collation from LDML rules over a root, reading each `[import lang-u-co-type]` from
+ * `resolver(lang, type)`: the rules of that locale's collation type (`"standard"` when the tag
+ * names none), or None when there are none.
+ */
+tailor_with_imports(rules: string, root: Root, resolver: &Fn(string, string) -> Option[string]) -> Result[Collation, TailoringError]
+    val opts = if root == Ducet then collation_options() else cldr_options()
+    var b = Builder(root_tables(root), opts, empty_tail(), map(), buf[u128](), buf[u8](), buf[u8](), buf[u32](), buf[u32](),
+        buf[u32](), buf[u8](), buf[u128](), map(), buf[u32](), buf[u128](), false, false, 0, buf[u32](), buf[usize](), 0, 0,
+        resolver)
+    b.load(rules)
+    b.parse()?
+    b.finish()
+
+private const Common2: u32 = 0x20
+private const Common3: u32 = 0x02
+private const KRoot: u8 = 0
+private const KTail: u8 = 1
+private const KBefore: u8 = 2
+private const KCommon: u8 = 3
+
+private common(level: u8) -> u32 = if level == 2 then Common2 else Common3
+
+private err[T](reason: TailoringReason, offset: usize) -> Result[T, TailoringError] = Err(TailoringError(reason, offset))
+
+private temp_ce(idx: u32, strength: u8) -> u128 = (u128(idx) << 32) | (u128(strength) << 2) | 2
+
+private is_temp(ce: u128) -> bool = (ce & 2) != 0
+
+private temp_index(ce: u128) -> u32 = u32((ce >> 32) & 0xFFFFFFFF)
+
+private ce_strength(ce: u128) -> u8
+    if is_temp(ce) then return u8((ce >> 2) & 7)
+    if wide_primary(ce) != 0 then return 1
+    if wide_secondary(ce) != 0 then return 2
+    if wide_tertiary(ce) != 0 then return 3
+    5
+
+private is_white(c: u32) -> bool = (c >= 9 && c <= 13) || c == 0x20 || c == 0x85 || c == 0x200E || c == 0x200F || c == 0x2028 || c == 0x2029
+
+private is_syntax(c: u32) -> bool = (c >= 0x21 && c <= 0x2F) || (c >= 0x3A && c <= 0x40) || (c >= 0x5B && c <= 0x60) || (c >= 0x7B && c <= 0x7E)
+
+private hex_value(c: u32) -> int
+    if c >= 0x30 && c <= 0x39 then return int(c - 0x30)
+    if c >= 0x41 && c <= 0x46 then return int(c - 0x41 + 10)
+    if c >= 0x61 && c <= 0x66 then return int(c - 0x61 + 10)
+    -1
+
+private utf8_len(c: u32) -> usize = if c < 0x80 then 1 elif c < 0x800 then 2 elif c < 0x10000 then 3 else 4
+
+private eq_ascii(cps: Buf[u32], s: string) -> bool
+    var i = 0usize
+    for ch in s.chars
+        if i >= cps.len() || cps[i] != u32(ch) then return false
+        i += 1
+    i == cps.len()
+
+private[collation] to_string(cps: Buf[u32]) -> string
+    val bytes = buf[u8]()
+    for c in cps
+        if c < 0x80
+            bytes.push(u8(c))
+        elif c < 0x800
+            bytes.push(u8(0xC0 | (c >> 6)))
+            bytes.push(u8(0x80 | (c & 0x3F)))
+        elif c < 0x10000
+            bytes.push(u8(0xE0 | (c >> 12)))
+            bytes.push(u8(0x80 | ((c >> 6) & 0x3F)))
+            bytes.push(u8(0x80 | (c & 0x3F)))
+        else
+            bytes.push(u8(0xF0 | (c >> 18)))
+            bytes.push(u8(0x80 | ((c >> 12) & 0x3F)))
+            bytes.push(u8(0x80 | ((c >> 6) & 0x3F)))
+            bytes.push(u8(0x80 | (c & 0x3F)))
+    from_utf8(bytes.view()).unwrap()
+
+/** Whether a code point is its own NFD and a starter, as a starred relation's characters must be. */
+private is_inert(c: u32) -> bool
+    val d = nfd_code_points(one_cp(c).view())
+    d.len() == 1 && d[0] == c && combining_class(c) == 0
+
+private[collation] one_cp(c: u32) -> Buf[u32]
+    val out = buf[u32]()
+    out.push(c)
+    out
+
+/** The rule parser and the node lists it builds. */
+private struct Builder
+    tables: RootTables
+    opts: CollationOptions
+    tail: TailTable
+    chains: Map[u64, u32]
+    rces: Buf[u128]
+    strength: Buf[u8]
+    kind: Buf[u8]
+    weight: Buf[u32]
+    prev: Buf[u32]
+    next: Buf[u32]
+    flags: Buf[u8]
+    node_ce: Buf[u128]
+    suppressed: Map[u32, bool]
+    heads: Buf[u32]
+    specials: Buf[u128]
+    custom_variable: bool
+    quaternary: bool
+    variable_top: u32
+    cps: Buf[u32]
+    offs: Buf[usize]
+    at: usize
+    depth: int
+    resolver: &Fn(string, string) -> Option[string]
+
+    // ------------------------------------------------------------------ the parser
+
+    private load(*self, rules: string)
+        self.cps = buf[u32]()
+        self.offs = buf[usize]()
+        var off = 0usize
+        for ch in rules.chars
+            self.cps.push(u32(ch))
+            self.offs.push(off)
+            off += utf8_len(u32(ch))
+        self.offs.push(off)
+        self.at = 0
+
+    private offset(self) -> usize = self.offs[if self.at < self.cps.len() then self.at else self.cps.len()]
+
+    private peek(self) -> u32 = if self.at < self.cps.len() then self.cps[self.at] else 0xFFFFFFFF
+
+    private skip_white(*self)
+        while self.at < self.cps.len() && is_white(self.cps[self.at]) do self.at += 1
+
+    private skip_comment(*self)
+        while self.at < self.cps.len() && self.cps[self.at] != 0x0A && self.cps[self.at] != 0x0D do self.at += 1
+
+    private parse(*self) -> Result[unit, TailoringError]
+        while self.at < self.cps.len()
+            val c = self.cps[self.at]
+
+            if is_white(c)
+                self.at += 1
+            elif c == 0x26
+                self.rule_chain()?
+            elif c == 0x5B
+                self.setting()?
+            elif c == 0x23
+                self.skip_comment()
+            elif c == 0x40
+                self.opts.backwards_secondary = true
+                self.at += 1
+            elif c == 0x21
+                self.at += 1
+            else
+                return err(ExpectedReset, self.offset())
+
+        Ok(())
+
+    /** One escape after a backslash; `self.at` is just past the backslash. */
+    private escape(*self) -> Result[u32, TailoringError]
+        val start = self.offset()
+        if self.at >= self.cps.len() then return err(BadEscape, start)
+
+        val c = self.cps[self.at]
+        self.at += 1
+        var digits = 0
+        var braced = false
+
+        if c == 0x75
+            digits = 4
+        elif c == 0x55
+            digits = 8
+        elif c == 0x78
+            if self.peek() == 0x7B
+                braced = true
+                self.at += 1
+            digits = 2
+        elif c == 0x6E
+            return Ok(0x0A)
+        elif c == 0x74
+            return Ok(0x09)
+        elif c == 0x72
+            return Ok(0x0D)
+        else
+            return Ok(c)
+
+        var v = 0u32
+        var n = 0
+
+        loop
+            if braced && self.peek() == 0x7D
+                self.at += 1
+                break
+            if !braced && n == digits then break
+            val h = hex_value(self.peek())
+            if h < 0
+                if c == 0x78 && !braced && n > 0 then break
+                return err(BadEscape, start)
+            v = v * 16 + u32(h)
+            n += 1
+            self.at += 1
+            if v > 0x10FFFF then return err(BadEscape, start)
+
+        if n == 0 then return err(BadEscape, start)
+        Ok(v)
+
+    /** A string: literal characters, quoted text and escapes, up to white space or a syntax
+     * character.
+     */
+    private string_at(*self) -> Result[Buf[u32], TailoringError]
+        val out = buf[u32]()
+        val start = self.offset()
+
+        while self.at < self.cps.len()
+            val c = self.cps[self.at]
+
+            if c == 0x27
+                self.at += 1
+                if self.peek() == 0x27
+                    out.push(0x27)
+                    self.at += 1
+                    continue
+                loop
+                    if self.at >= self.cps.len() then return err(UnterminatedQuote, start)
+                    val q = self.cps[self.at]
+                    self.at += 1
+                    if q == 0x27
+                        if self.peek() == 0x27
+                            self.at += 1
+                        else
+                            break
+                    out.push(q)
+            elif c == 0x5C
+                self.at += 1
+                out.push(self.escape()?)
+            elif is_syntax(c) || is_white(c)
+                break
+            else
+                out.push(c)
+                self.at += 1
+
+        for c in out
+            if (c >= 0xD800 && c <= 0xDFFF) || (c >= 0xFFFD && c <= 0xFFFF) then return err(BadCharacter, start)
+
+        Ok(out)
+
+    /** A relation's or reset's string, white space around it skipped; empty is refused. */
+    private tailoring_string(*self) -> Result[Buf[u32], TailoringError]
+        self.skip_white()
+        val start = self.offset()
+        val s = self.string_at()?
+        if s.len() == 0 then return err(MissingString, start)
+        self.skip_white()
+        Ok(s)
+
+    private rule_chain(*self) -> Result[unit, TailoringError]
+        val reset_strength = self.reset()?
+        var first = true
+
+        loop
+            self.skip_white()
+            val start = self.offset()
+            val (strength, starred) = self.relation_operator()
+
+            if strength == 0
+                if self.peek() == 0x23
+                    self.skip_comment()
+                    continue
+                if first then return err(MissingRelation, start)
+                return Ok(())
+
+            if reset_strength < 5
+                if first && strength != reset_strength then return err(BeforeMismatch, start)
+                if !first && strength < reset_strength then return err(BeforeMismatch, start)
+
+            if starred then self.starred(strength)? else self.relation_strings(strength, start)?
+            first = false
+
+    /** The relation operator at the cursor, consumed: its strength (1–4, or 5 for `=`) and whether
+     * it is starred; strength 0 when there is none.
+     */
+    private relation_operator(*self) -> (u8, bool)
+        val c = self.peek()
+        var strength = 0u8
+
+        if c == 0x3C
+            while strength < 4 && self.peek() == 0x3C
+                strength += 1
+                self.at += 1
+        elif c == 0x3B
+            self.at += 1
+            return (2, false)
+        elif c == 0x2C
+            self.at += 1
+            return (3, false)
+        elif c == 0x3D
+            self.at += 1
+            strength = 5
+        else
+            return (0, false)
+
+        if self.peek() == 0x2A
+            self.at += 1
+            return (strength, true)
+
+        (strength, false)
+
+    private reset(*self) -> Result[u8, TailoringError]
+        self.at += 1
+        self.skip_white()
+        var strength = 5u8
+
+        if self.word_ahead("[before")
+            val save = self.at
+            self.at += 7
+            self.skip_white()
+            val c = self.peek()
+            if c >= 0x31 && c <= 0x33 && self.at + 1 < self.cps.len() && self.cps[self.at + 1] == 0x5D
+                strength = u8(c - 0x30)
+                self.at += 2
+                self.skip_white()
+            else
+                self.at = save
+
+        val start = self.offset()
+        if self.at >= self.cps.len() then return err(MissingString, start)
+
+        if self.peek() == 0x5B
+            val ce = self.special_position()?
+            self.rces.clear()
+            self.rces.extend(ce.view())
+        else
+            val s = self.tailoring_string()?
+            self.rces = raw_elements(nfd_code_points(s.view()), self.weigher())
+
+        if strength < 5 then self.reset_before(strength, start)?
+        Ok(strength)
+
+    private word_ahead(self, w: string) -> bool
+        var i = self.at
+        for ch in w.chars
+            if i >= self.cps.len() || self.cps[i] != u32(ch) then return false
+            i += 1
+        true
+
+    /** Words up to the closing `]` of a bracket, consumed with it. */
+    private bracket_words(*self) -> Result[Buf[Buf[u32]], TailoringError]
+        val start = self.offset()
+        self.at += 1
+        val words = buf[Buf[u32]]()
+
+        loop
+            self.skip_white()
+            if self.at >= self.cps.len() then return err(BadSetting, start)
+            if self.peek() == 0x5D
+                self.at += 1
+                return Ok(words)
+            if self.peek() == 0x5B then return Ok(words)
+            val w = buf[u32]()
+            while self.at < self.cps.len() && !is_white(self.peek()) && self.peek() != 0x5D && self.peek() != 0x5B
+                w.push(self.peek())
+                self.at += 1
+            words.push(w)
+
+    private special_position(*self) -> Result[Buf[u128], TailoringError]
+        val start = self.offset()
+        val words = self.bracket_words()?
+        val name = buf[u32]()
+
+        for i in 0..<words.len()
+            if i > 0 then name.push(0x20)
+            name.extend(words[i].view())
+
+        val names = ["first tertiary ignorable", "last tertiary ignorable", "first secondary ignorable",
+            "last secondary ignorable", "first primary ignorable", "last primary ignorable", "first variable",
+            "last variable", "first regular", "last regular", "first implicit", "last implicit", "first trailing",
+            "last trailing", "top", "variable top"]
+        var which = -1
+
+        for i in 0..<names.len
+            if eq_ascii(name, names[i]) then which = int(i)
+
+        if which < 0 then return err(BadPosition, start)
+        if which == 14 then which = 9
+        if which == 15 then which = 7
+        if self.specials.len() == 0 then self.specials = special_elements(self.tables)
+
+        val out = buf[u128]()
+        if which == 10 || which == 11
+            val cp = if which == 10 then 0x4E00u32 else 0x10FFFDu32
+            push_single(self.tables, cp, out)
+        else
+            out.push(self.specials[usize(which)])
+        Ok(out)
+
+    private setting(*self) -> Result[unit, TailoringError]
+        val start = self.offset()
+        val words = self.bracket_words()?
+        if words.len() == 0 then return err(BadSetting, start)
+
+        val key = words[0]
+        val value = if words.len() > 1 then words[1] else buf[u32]()
+        val on = eq_ascii(value, "on")
+        val off = eq_ascii(value, "off")
+
+        if eq_ascii(key, "suppressContractions") || eq_ascii(key, "optimize")
+            if words.len() != 1 || self.peek() != 0x5B then return err(BadSet, start)
+            val set = self.unicode_set()?
+            self.skip_white()
+            if self.peek() != 0x5D then return err(BadSet, start)
+            self.at += 1
+            if eq_ascii(key, "suppressContractions")
+                for c in set do self.suppressed.put(c, true)
+            return Ok(())
+
+        if words.len() > 0 && self.at > 0 && self.cps[self.at - 1] != 0x5D then return err(BadSetting, start)
+
+        if eq_ascii(key, "reorder") then return err(ReorderUnsupported, start)
+
+        if eq_ascii(key, "import")
+            if words.len() != 2 then return err(BadSettingValue, start)
+            return self.import_rules(value, start)
+
+        if words.len() != 2 then return err(BadSettingValue, start)
+
+        if eq_ascii(key, "strength")
+            self.opts.strength = if eq_ascii(value, "1") then 1 elif eq_ascii(value, "2") then 2 elif eq_ascii(value, "3") then 3 elif eq_ascii(value, "4") then 4 elif eq_ascii(value, "I") then 5 else return err(BadSettingValue, start)
+        elif eq_ascii(key, "alternate")
+            self.opts.alternate = if eq_ascii(value, "shifted") then Shifted elif eq_ascii(value, "non-ignorable") then NonIgnorable else return err(BadSettingValue, start)
+        elif eq_ascii(key, "backwards")
+            if !eq_ascii(value, "2") then return err(BadSettingValue, start)
+            self.opts.backwards_secondary = true
+        elif eq_ascii(key, "caseLevel") || eq_ascii(key, "numericOrdering") || eq_ascii(key, "normalization") || eq_ascii(key, "hiraganaQ")
+            if !on && !off then return err(BadSettingValue, start)
+            if eq_ascii(key, "caseLevel") then self.opts.case_level = on
+            if eq_ascii(key, "numericOrdering") then self.opts.numeric = on
+        elif eq_ascii(key, "caseFirst")
+            self.opts.case_first = if eq_ascii(value, "upper") then Upper elif eq_ascii(value, "lower") then Lower elif off then Off else return err(BadSettingValue, start)
+        elif eq_ascii(key, "maxVariable")
+            val first = if eq_ascii(value, "space") then 0x5Fu32 elif eq_ascii(value, "punct") then 0x60u32 elif eq_ascii(value, "symbol") then 0xA4u32 elif eq_ascii(value, "currency") then 0x30u32 else return err(BadSettingValue, start)
+            self.custom_variable = true
+            self.variable_top = (primary(self.tables.elements(first)[0]) << 16) - 1
+        else
+            return err(BadSetting, start)
+
+        Ok(())
+
+    /** `[import tag]`: the resolver's rules for the tag, parsed into this builder in place. */
+    private import_rules(*self, tag: Buf[u32], start: usize) -> Result[unit, TailoringError]
+        if self.depth >= 8 then return err(ImportTooDeep, start)
+
+        val lang = buf[u32]()
+        var kind = buf[u32]()
+        var i = 0usize
+
+        while i < tag.len() && tag[i] != 0x40 && !(tag[i] == 0x2D && i + 1 < tag.len() && (tag[i + 1] == 0x75 || tag[i + 1] == 0x55) && (i + 2 == tag.len() || tag[i + 2] == 0x2D))
+            lang.push(if tag[i] == 0x5F then 0x2D else tag[i])
+            i += 1
+
+        while i + 3 < tag.len()
+            if (tag[i] == 0x63 && tag[i + 1] == 0x6F && tag[i + 2] == 0x2D) || (tag[i] == 0x3D)
+                i += if tag[i] == 0x3D then 1 else 3
+                while i < tag.len() && tag[i] != 0x2D && tag[i] != 0x3B
+                    kind.push(tag[i])
+                    i += 1
+                break
+            i += 1
+
+        if kind.len() == 0 then kind = code_points("standard")
+
+        val rules = (self.resolver)(to_string(lang), to_string(kind))
+        if rules.is_none() then return err(ImportUnresolved, start)
+
+        val save_cps = self.cps
+        val save_offs = self.offs
+        val save_at = self.at
+        self.depth += 1
+        self.load(rules.unwrap())
+        val r = self.parse()
+        self.depth -= 1
+        self.cps = save_cps
+        self.offs = save_offs
+        self.at = save_at
+
+        r match
+            Ok(_) -> Ok(())
+            Err(e) -> if e.reason == ImportTooDeep || e.reason == ImportUnresolved then err(e.reason, start) else Err(TailoringError(e.reason, start))
+
+    /** A set of literal characters and ranges, `[a-zЀ]`, nested sets united. */
+    private unicode_set(*self) -> Result[Buf[u32], TailoringError]
+        val start = self.offset()
+        self.at += 1
+        val out = buf[u32]()
+        if self.peek() == 0x5E || self.peek() == 0x3A then return err(BadSet, start)
+
+        loop
+            self.skip_white()
+            if self.at >= self.cps.len() then return err(BadSet, start)
+            val c = self.peek()
+
+            if c == 0x5D
+                self.at += 1
+                return Ok(out)
+
+            if c == 0x5B
+                out.extend(self.unicode_set()?.view())
+                continue
+
+            val lo = self.set_char()?
+            self.skip_white()
+
+            if self.peek() == 0x2D
+                self.at += 1
+                self.skip_white()
+                val hi = self.set_char()?
+                if hi < lo then return err(BadSet, start)
+                for x in lo..hi do out.push(x)
+            else
+                out.push(lo)
+
+    private set_char(*self) -> Result[u32, TailoringError]
+        val start = self.offset()
+        val c = self.peek()
+
+        if c == 0x5C
+            self.at += 1
+            if self.peek() == 0x70 || self.peek() == 0x50 || self.peek() == 0x4E then return err(BadSet, start)
+            return self.escape()
+
+        if c == 0x27
+            val s = self.string_at()?
+            if s.len() != 1 then return err(BadSet, start)
+            return Ok(s[0])
+
+        if c == 0x5D || c == 0x5B || c == 0x2D || c == 0x26 then return err(BadSet, start)
+        self.at += 1
+        Ok(c)
+
+    private relation_strings(*self, strength: u8, start: usize) -> Result[unit, TailoringError]
+        var prefix = buf[u32]()
+        var s = self.tailoring_string()?
+
+        if self.peek() == 0x7C
+            self.at += 1
+            prefix = s
+            s = self.tailoring_string()?
+
+        var ext = buf[u32]()
+        if self.peek() == 0x2F
+            self.at += 1
+            ext = self.tailoring_string()?
+
+        if prefix.len() > 0 && (combining_class(prefix[0]) != 0 || combining_class(s[0]) != 0) then return err(BadPrefix, start)
+
+        self.add_relation(strength, prefix, s, ext, start)
+
+
+    private starred(*self, strength: u8) -> Result[unit, TailoringError]
+        self.skip_white()
+        val start = self.offset()
+        var raw = self.string_at()?
+        if raw.len() == 0 then return err(MissingString, start)
+        var last = 0u32
+
+        loop
+            for c in raw
+                if !is_inert(c) then return err(BadStarred, start)
+                self.add_relation(strength, buf[u32](), one_cp(c), buf[u32](), start)?
+                last = c
+
+            if self.peek() != 0x2D then break
+            self.at += 1
+            raw = self.string_at()?
+            if raw.len() == 0 then return err(BadStarred, start)
+            val hi = raw[0]
+            if hi < last then return err(BadStarred, start)
+
+            var c = last + 1
+            while c <= hi
+                if (c >= 0xD800 && c <= 0xDFFF) || (c >= 0xFFFD && c <= 0xFFFF) || !is_inert(c) then return err(BadStarred, start)
+                self.add_relation(strength, buf[u32](), one_cp(c), buf[u32](), start)?
+                c += 1
+
+            raw.remove(0)
+            last = hi
+
+        self.skip_white()
+        Ok(())
+
+    // ------------------------------------------------------------------ the node lists
+
+    private weigher(self) -> Weigher =
+        Weigher(self.opts, self.tables, self.tail, true, false, false, false, 0)
+
+    private new_node(*self, strength: u8, kind: u8, weight: u32) -> u32
+        val idx = u32(self.strength.len())
+        self.strength.push(strength)
+        self.kind.push(kind)
+        self.weight.push(weight)
+        self.prev.push(NoNode)
+        self.next.push(NoNode)
+        self.flags.push(0)
+        self.node_ce.push(0)
+        idx
+
+    private insert_between(*self, before: u32, after: u32, strength: u8, kind: u8, weight: u32) -> u32
+        val idx = self.new_node(strength, kind, weight)
+        self.prev[usize(idx)] = before
+        self.next[usize(idx)] = after
+        self.next[usize(before)] = idx
+        if after != NoNode then self.prev[usize(after)] = idx
+        idx
+
+    /** The head node of a root primary's list, made on first use. */
+    private chain(*self, p: u32, continuation: bool) -> u32
+        val key = u64(p) | (if continuation then 1u64 << 32 else 0u64)
+        self.chains.get(key) match
+            Some(h) -> h
+            None ->
+                val h = self.new_node(1, KRoot, p)
+                self.chains.put(key, h)
+                self.heads.push(h)
+                h
+
+    private find_common(self, idx: u32, level: u8) -> u32
+        if self.strength[usize(idx)] >= level then return idx
+        val bit = if level == 2 then 1u8 else 2u8
+        if (self.flags[usize(idx)] & bit) == 0 then return idx
+
+        var i = self.next[usize(idx)]
+        while !(self.kind[usize(i)] == KCommon && self.strength[usize(i)] == level) do i = self.next[usize(i)]
+        i
+
+    /** The node of a root weight at `level` below node `idx`, inserted in weight order if absent. */
+    private weak_node(*self, idx: u32, w: u32, level: u8) -> u32
+        if w == common(level) then return self.find_common(idx, level)
+
+        val bit = if level == 2 then 1u8 else 2u8
+
+        if w != 0 && w < common(level) && (self.flags[usize(idx)] & bit) == 0
+            var carried = 0u8
+            if level == 2
+                carried = self.flags[usize(idx)] & 2
+                self.flags[usize(idx)] &= 1
+            self.flags[usize(idx)] |= bit
+            val after = self.next[usize(idx)]
+            val a = self.insert_between(idx, after, level, KRoot, w)
+            val c = self.insert_between(a, after, level, KCommon, common(level))
+            self.flags[usize(c)] = carried
+            return a
+
+        var i = idx
+
+        loop
+            val n = self.next[usize(i)]
+            if n == NoNode then break
+            val ns = self.strength[usize(n)]
+            if ns < level then break
+            if ns == level && (self.kind[usize(n)] == KRoot || self.kind[usize(n)] == KCommon)
+                if self.weight[usize(n)] == w then return n
+                if self.weight[usize(n)] > w then break
+            i = n
+
+        self.insert_between(i, self.next[usize(i)], level, KRoot, w)
+
+    private node_for_root_ce(*self, ce: u128, strength: u8) -> u32
+        val p = wide_primary(ce) >> 16
+        val s = wide_secondary(ce) >> 16
+        val t = wide_tertiary(ce) >> 16
+        val continuation = p != 0 && s == 0 && t == 0
+        var idx = self.chain(p, continuation)
+
+        if continuation then return idx
+        if strength >= 2 then idx = self.weak_node(idx, s, 2)
+        if strength >= 3 then idx = self.weak_node(idx, t, 3)
+        idx
+
+    /** The node of the reset position for a relation of `strength`: the last reset element at least
+     * that strong, the weaker ones after it dropped.
+     */
+    private node_for_ces(*self, strength: u8, at: usize) -> Result[u32, TailoringError]
+        loop
+            if self.rces.len() == 0
+                self.rces.push(0)
+                break
+            if ce_strength(self.rces[self.rces.len() - 1]) <= strength then break
+            self.rces.truncate(self.rces.len() - 1)
+
+        val n = self.rces.len()
+        val ce = self.rces[n - 1]
+        if is_temp(ce) then return Ok(temp_index(ce))
+
+        val base = UcolUnassignedBase << 16
+        val lead = if n >= 2 && wide_secondary(ce) == 0 && wide_tertiary(ce) == 0 then self.rces[n - 2] else ce
+        if !is_temp(lead) && wide_primary(lead) >= base && wide_primary(lead) < base + (0x40 << 16) then return err(UnassignedReset, at)
+
+        Ok(self.node_for_root_ce(ce, strength))
+
+    private reset_before(*self, strength: u8, at: usize) -> Result[unit, TailoringError]
+        var idx = self.node_for_ces(strength, at)?
+
+        while self.strength[usize(idx)] > strength do idx = self.prev[usize(idx)]
+
+        if self.kind[usize(idx)] == KTail && self.strength[usize(idx)] == strength
+            idx = self.prev[usize(idx)]
+        elif strength == 1
+            if self.kind[usize(idx)] != KRoot then return err(BeforeIgnorable, at)
+            val p = self.weight[usize(idx)]
+            if p == 0 then return err(BeforeIgnorable, at)
+            val ce = self.rces[self.rces.len() - 1]
+            val continuation = !is_temp(ce) && wide_secondary(ce) == 0 && wide_tertiary(ce) == 0
+            idx = self.chain(p - 1, continuation)
+            while self.next[usize(idx)] != NoNode do idx = self.next[usize(idx)]
+        else
+            idx = self.find_common(idx, 2)
+            if strength >= 3 then idx = self.find_common(idx, 3)
+
+            if self.strength[usize(idx)] == strength
+                val w = self.weight[usize(idx)]
+                if w == 0 then return err(BeforeIgnorable, at)
+                val below = w - 1
+                val before = self.prev[usize(idx)]
+                var i = before
+                var pw = 0xFFFFFFFFu32
+
+                loop
+                    val s = self.strength[usize(i)]
+                    if s < strength
+                        pw = common(strength)
+                        break
+                    if s == strength && self.kind[usize(i)] != KTail
+                        if self.kind[usize(i)] != KBefore then pw = self.weight[usize(i)]
+                        break
+                    i = self.prev[usize(i)]
+
+                idx = if pw == below then before else self.insert_between(before, idx, strength, KRoot, below)
+            else
+                val bit = if strength == 2 then 1u8 else 2u8
+                var carried = 0u8
+                if strength == 2
+                    carried = self.flags[usize(idx)] & 2
+                    self.flags[usize(idx)] &= 1
+                self.flags[usize(idx)] |= bit
+                val after = self.next[usize(idx)]
+                val b = self.insert_between(idx, after, strength, KBefore, 0)
+                val c = self.insert_between(b, after, strength, KCommon, common(strength))
+                self.flags[usize(c)] = carried
+                idx = b
+
+        self.rces[self.rces.len() - 1] = temp_ce(idx, strength)
+        Ok(())
+
+    private insert_tailored_after(*self, idx0: u32, strength: u8) -> u32
+        var idx = idx0
+        if strength >= 2 then idx = self.find_common(idx, 2)
+        if strength >= 3 then idx = self.find_common(idx, 3)
+
+        loop
+            val n = self.next[usize(idx)]
+            if n == NoNode || self.strength[usize(n)] <= strength then break
+            idx = n
+
+        if strength == 4 then self.quaternary = true
+        self.insert_between(idx, self.next[usize(idx)], strength, KTail, 0)
+
+    private add_relation(*self, strength: u8, prefix: Buf[u32], s: Buf[u32], ext: Buf[u32], at: usize) -> Result[unit, TailoringError]
+        if strength != 5
+            val idx = self.node_for_ces(strength, at)?
+            val ce = self.rces[self.rces.len() - 1]
+            if strength == 1 && !is_temp(ce) && wide_primary(ce) == 0 then return err(PrimaryAfterIgnorable, at)
+            if strength == 4 && ce == 0 then return err(QuaternaryAfterIgnorable, at)
+            val node = self.insert_tailored_after(idx, strength)
+            val cs = ce_strength(ce)
+            self.rces[self.rces.len() - 1] = temp_ce(node, if strength < cs then strength else cs)
+
+        val ces = buf[u128]()
+        ces.extend(self.rces.view())
+        if ext.len() > 0 then ces.extend(raw_elements(nfd_code_points(ext.view()), self.weigher()).view())
+
+        self.add_entry(nfd_code_points(prefix.view()), nfd_code_points(s.view()), ces)
+        Ok(())
+
+    /** Maps `prefix|cps` to `ces`, first giving a new starter its root mappings. */
+    private add_entry(*self, prefix: Buf[u32], cps: Buf[u32], ces: Buf[u128])
+        val starter = cps[0]
+        if !self.tail.starts.has(starter) then self.start_starter(starter)
+
+        var e = self.tail.starts.get(starter).unwrap()
+        while e != NoEntry
+            val x = self.tail.entries[usize(e)]
+            if same_list(x.cps, cps) && same_list(x.prefix, prefix)
+                self.tail.entries[usize(e)] = TailEntry(x.prefix, x.cps, ces, x.next)
+                return
+            e = x.next
+
+        self.push_entry(prefix, cps, ces)
+
+    private push_entry(*self, prefix: Buf[u32], cps: Buf[u32], ces: Buf[u128])
+        val starter = cps[0]
+        val head = self.tail.starts.get(starter).unwrap_or(NoEntry)
+        self.tail.entries.push(TailEntry(prefix, cps, ces, head))
+        self.tail.starts.put(starter, u32(self.tail.entries.len() - 1))
+
+    /** A starter's own root mapping and, unless suppressed, its root contractions. */
+    private start_starter(*self, cp: u32)
+        self.tail.starts.put(cp, NoEntry)
+        val single = buf[u128]()
+        push_single(self.tables, cp, single)
+        self.push_entry(buf[u32](), one_cp(cp), single)
+
+        if self.suppressed.has(cp) then return
+
+        val root = self.tables.contraction_root(cp)
+        if root.is_none() then return
+
+        val nodes = buf[u32]()
+        val paths = buf[Buf[u32]]()
+        nodes.push(root.unwrap())
+        paths.push(one_cp(cp))
+
+        while nodes.len() > 0
+            val node = nodes.pop().unwrap()
+            val path = paths.pop().unwrap()
+            val list = self.tables.node_elements(node)
+
+            if list.len() > 0 && path.len() > 1
+                val ces = buf[u128]()
+                for ce in list do ces.push(widen(ce))
+                self.push_entry(buf[u32](), path, ces)
+
+            val (first, count) = self.tables.children(node)
+            for k in first..<first + count
+                val next = buf[u32]()
+                next.extend(path.view())
+                next.push(self.tables.node_code_point(k))
+                nodes.push(k)
+                paths.push(next)
+
+    // ------------------------------------------------------------------ the weights
+
+    private is_variable_primary(self, p: u32) -> bool =
+        p != 0 && (p >> 16) >= self.tables.variable_low && (p >> 16) <= self.tables.variable_high
+
+    /** Gives every node of one list its wide element. */
+    private assign(*self, head: u32) -> Result[unit, TailoringError]
+        var cur = [self.weight[usize(head)] << 16, Common2 << 16, Common3 << 16, 0u32]
+        var seen = [true, false, false, false]
+        var i = self.next[usize(head)]
+
+        while i != NoNode
+            val n = usize(self.strength[usize(i)])
+            val k = self.kind[usize(i)]
+
+            if k == KTail
+                if n == 1 && cur[0] == 0 then return err(PrimaryAfterIgnorable, 0)
+                if n < 4 && cur[n - 1] == 0 then cur[n - 1] = 1 << 16
+                if (cur[n - 1] & 0xFFFF) == 0xFFFF then return err(GapOverflow, 0)
+                cur[n - 1] += 1
+            elif k == KBefore
+                var count = 0u32
+                var target = common(u8(n))
+                var j = self.next[usize(i)]
+                while j != NoNode
+                    val s = usize(self.strength[usize(j)])
+                    if s < n then break
+                    if s == n
+                        if self.kind[usize(j)] != KTail
+                            target = self.weight[usize(j)]
+                            break
+                        count += 1
+                    j = self.next[usize(j)]
+                val start = (target << 16) - count - 1
+                if seen[n - 1] && start <= cur[n - 1] then return err(GapOverflow, 0)
+                cur[n - 1] = start
+            else
+                cur[n - 1] = self.weight[usize(i)] << 16
+
+            // `seen` marks a level whose current weight is a node's own, not the implied common
+            // weight of a stronger node; a before-chain must stay above only the former.
+            seen[n - 1] = true
+            for m in n..<4 do seen[m] = false
+            if n < 2 then cur[1] = Common2 << 16
+            if n < 3 then cur[2] = Common3 << 16
+            if n < 4 then cur[3] = 0
+
+            self.node_ce[usize(i)] = wide_element(cur[0], cur[1], cur[2], cur[3], self.is_variable_primary(cur[0]))
+            i = self.next[usize(i)]
+
+        Ok(())
+
+    private finish(*self) -> Result[Collation, TailoringError]
+        var tailored = false
+
+        for h in self.heads
+            self.assign(h)?
+
+        for k in self.kind
+            if k == KTail then tailored = true
+
+        for e in 0..<self.tail.entries.len()
+            val x = self.tail.entries[e]
+            val ces = buf[u128]()
+            for ce in x.ces do ces.push(if is_temp(ce) then self.node_ce[usize(temp_index(ce))] else ce)
+            self.tail.entries[e] = TailEntry(x.prefix, x.cps, ces, x.next)
+
+        val custom = self.custom_variable || tailored
+        val top = if self.custom_variable then self.variable_top else (self.tables.variable_high << 16) | 0xFFFF
+        Ok(Collation(self.opts, self.tail, tailored, self.quaternary, custom, top))
+
+/** The elements of the special reset positions, in the order `[first tertiary ignorable]`,
+ * `[last tertiary ignorable]`, secondary ignorable, primary ignorable, variable, regular, implicit
+ * (unused here), trailing, each first then last.
+ */
+private special_elements(t: RootTables) -> Buf[u128]
+    var sec_lo = 0xFFFFFFFFu32
+    var sec_hi = 0u32
+    var ter_lo = 0xFFFFFFFFu32
+    var ter_hi = 0u32
+    var pi_lo = 0u32
+    var pi_hi = 0u32
+    var var_lo = 0xFFFFFFFFu32
+    var var_hi = 0u32
+    var reg_lo = 0xFFFFFFFFu32
+    var reg_hi = 0u32
+    var trail_lo = 0xFFFFFFFFu32
+    var trail_hi = 0u32
+    val floor = t.implicit_floor()
+
+    for ce in t.all_elements()
+        val p = primary(ce)
+        val s = secondary(ce)
+        val ter = tertiary(ce)
+
+        if p == 0 && s == 0 && ter != 0
+            if ter < ter_lo then ter_lo = ter
+            if ter > ter_hi then ter_hi = ter
+        elif p == 0 && s != 0
+            if s < sec_lo || (s == sec_lo && ter < tertiary(pi_lo))
+                sec_lo = s
+                pi_lo = ce
+            if s > sec_hi || (s == sec_hi && ter > tertiary(pi_hi))
+                sec_hi = s
+                pi_hi = ce
+        elif p >= t.variable_low && p <= t.variable_high
+            if p < var_lo then var_lo = p
+            if p > var_hi then var_hi = p
+        elif p > t.variable_high && p < floor
+            if p < reg_lo then reg_lo = p
+            if p > reg_hi then reg_hi = p
+        elif p >= 0xFC00 && s != 0
+            if p < trail_lo then trail_lo = p
+            if p > trail_hi then trail_hi = p
+
+    if ter_lo == 0xFFFFFFFF
+        ter_lo = Common3
+        ter_hi = Common3
+    if trail_lo == 0xFFFFFFFF
+        trail_lo = 0xFFFD
+        trail_hi = 0xFFFD
+
+    val out = buf[u128]()
+    out.push(0)
+    out.push(0)
+    out.push(wide_element(0, 0, ter_lo << 16, 0, false))
+    out.push(wide_element(0, 0, ter_hi << 16, 0, false))
+    out.push(widen(pi_lo))
+    out.push(widen(pi_hi))
+    out.push(wide_element(var_lo << 16, Common2 << 16, Common3 << 16, 0, true))
+    out.push(wide_element(var_hi << 16, Common2 << 16, Common3 << 16, 0, true))
+    out.push(wide_element(reg_lo << 16, Common2 << 16, Common3 << 16, 0, false))
+    out.push(wide_element(reg_hi << 16, Common2 << 16, Common3 << 16, 0, false))
+    out.push(0)
+    out.push(0)
+    out.push(wide_element(trail_lo << 16, Common2 << 16, Common3 << 16, 0, false))
+    out.push(wide_element(trail_hi << 16, Common2 << 16, Common3 << 16, 0, false))
+    out

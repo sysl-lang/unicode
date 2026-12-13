@@ -1,16 +1,25 @@
 module sh.sysl.unicode.collation
 
 import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
 import sh.sysl.unicode.normalization.{combining_class, nfd_code_points}
 
-// The Unicode Collation Algorithm (UTS #10) over the DUCET root: NFD, collation elements with the
-// longest contiguous and discontiguous contraction match (S2.1), implicit weights, variable
-// weighting, sort keys, and a comparison that stops at the first difference.
+// The Unicode Collation Algorithm (UTS #10) over a root table and, for a tailored `Collation`, the
+// tailoring's own mappings: NFD, collation elements with the longest contiguous and discontiguous
+// contraction match (S2.1), prefix contexts, implicit weights, variable weighting, sort keys, and a
+// comparison that stops at the first difference.
+//
+// Elements are read as wide elements, a `u128`: the primary in bits 96–127, the secondary in 64–95,
+// the tertiary in 40–63, a quaternary sub-weight in 24–39, and the variable flag in bit 0. Each
+// level's weight is its root weight shifted left by 16, with the low 16 bits free for the weights a
+// tailoring places between two root weights.
 //
 // A sort key is a byte string whose `memcmp` order is the collation order. Each level's non-zero
 // weights are written as 16-bit big-endian units, in the order 1, 2, case level, 3, 4, with the
 // unit 0x0000 between levels. Every weight is non-zero, so a string that is a prefix of another at
-// some level sorts first there.
+// some level sorts first there. Without a tailoring each weight is one unit, the root weight; a
+// tailored collation writes each weight of levels 1–4 as two units, the root part then the
+// sub-weight.
 
 /** How variable collation elements (DUCET's `*`: spaces, punctuation, most symbols) are weighted.
  * `NonIgnorable` weighs them like letters; `Shifted` moves their primary to level 4 and ignores
@@ -67,25 +76,53 @@ private is_upper_tertiary(t: u32) -> bool = t match
     _ -> false
 
 /** The case rank of tertiary weight `t` under `case_first`: 1 sorts before 2. */
-private case_rank(t: u32, first: CaseFirst) -> u64
+private case_rank(t: u32, first: CaseFirst) -> u128
     val upper = is_upper_tertiary(t)
     if first == Upper then (if upper then 1 else 2) else (if upper then 2 else 1)
 
-/** The elements of a code point standing alone: its root entry, or its implicit weights. */
-private push_single(t: RootTables, cp: u32, out: Buf[u32])
-    val e = t.elements(cp)
-    if e.len() > 0 then out.extend(e.view()) else out.extend(t.implicit_elements(cp).view())
+/** A wide element from its four weights and the variable flag. */
+private[collation] wide_element(p: u32, s: u32, t: u32, q: u32, variable: bool) -> u128 =
+    (u128(p) << 96) | (u128(s) << 64) | (u128(t & 0xFFFFFF) << 40) | (u128(q & 0xFFFF) << 24) | (if variable then 1u128 else 0u128)
 
-/** The level codes an options value compares, in key order; 5 is the case level, 6 the identical
- * level.
- */
-private levels(opts: CollationOptions) -> Buf[u8]
+/** The wide form of a packed root element: each weight shifted into its root part. */
+private[collation] widen(ce: u32) -> u128 =
+    wide_element(primary(ce) << 16, secondary(ce) << 16, tertiary(ce) << 16, 0, is_variable(ce))
+
+private[collation] wide_primary(ce: u128) -> u32 = u32(ce >> 96)
+private[collation] wide_secondary(ce: u128) -> u32 = u32((ce >> 64) & 0xFFFFFFFF)
+private[collation] wide_tertiary(ce: u128) -> u32 = u32((ce >> 40) & 0xFFFFFF)
+private[collation] wide_quaternary(ce: u128) -> u32 = u32((ce >> 24) & 0xFFFF)
+
+/** The elements of a code point standing alone: its root entry, or its implicit weights. */
+private[collation] push_single(t: RootTables, cp: u32, out: Buf[u128])
+    val e = t.elements(cp)
+    val list = if e.len() > 0 then e else t.implicit_elements(cp)
+    for ce in list do out.push(widen(ce))
+
+/** Everything weighing reads: the options, the root, and a tailoring's mappings and layout. */
+private[collation] struct Weigher
+    opts: CollationOptions
+    tables: RootTables
+    tail: TailTable
+    tailored: bool
+    wide: bool
+    quaternary: bool
+    custom_variable: bool
+    variable_top: u32
+
+/** A weigher for a root collation with no tailoring. */
+private[collation] root_weigher(opts: CollationOptions) -> Weigher =
+    Weigher(opts, root_tables(opts.root), empty_tail(), false, false, false, false, 0)
+
+/** The level codes a weigher compares, in key order; 5 is the case level, 6 the identical level. */
+private levels(w: Weigher) -> Buf[u8]
+    val opts = w.opts
     val lv = buf[u8]()
     lv.push(1)
     if opts.strength >= 2 then lv.push(2)
     if opts.case_level then lv.push(5)
     if opts.strength >= 3 then lv.push(3)
-    if opts.strength >= 4 && (opts.alternate == Shifted || opts.alternate == ShiftTrimmed) then lv.push(4)
+    if opts.strength >= 4 && (opts.alternate == Shifted || opts.alternate == ShiftTrimmed || w.quaternary) then lv.push(4)
     if opts.strength >= Identical then lv.push(6)
     lv
 
@@ -96,13 +133,13 @@ private identical_units(out: Buf[u32], cp: u32)
     out.push((cp >> 15) + 1)
     out.push((cp & 0x7FFF) | 0x8000)
 
-/** One level's weight of a weighed element: `w1 | w2 << 16 | w3 << 32 | wc << 40 | w4 << 48`. */
-private level_of(w: u64, level: u8) -> u32 = level match
-    1 -> u32(w & 0xFFFF)
-    2 -> u32((w >> 16) & 0xFFFF)
-    3 -> u32((w >> 32) & 0xFF)
-    5 -> u32((w >> 40) & 0xFF)
-    _ -> u32(w >> 48)
+/** One level's weight of a weighed element: `w1 | w2 << 32 | w3 << 64 | wc << 88 | w4 << 96`. */
+private level_of(w: u128, level: u8) -> u32 = level match
+    1 -> u32(w & 0xFFFFFFFF)
+    2 -> u32((w >> 32) & 0xFFFFFFFF)
+    3 -> u32((w >> 64) & 0xFFFFFF)
+    5 -> u32((w >> 88) & 0xFF)
+    _ -> u32(w >> 96)
 
 /** Walks the collation elements of one NFD code point sequence and weighs each for its options,
  * producing only as much as is asked for.
@@ -110,14 +147,13 @@ private level_of(w: u64, level: u8) -> u32 = level match
 private struct CeCursor
     text: Buf[u32]
     at: usize
-    pending: Buf[u32]
+    pending: Buf[u128]
     next_pending: usize
     after_variable: bool
-    opts: CollationOptions
-    tables: RootTables
+    w: Weigher
 
     /** The next weighed element with any non-zero weight, or 0 at the end. */
-    next(*self) -> u64
+    next(*self) -> u128
         loop
             if self.next_pending >= self.pending.len()
                 if !self.fill() then return 0
@@ -129,18 +165,22 @@ private struct CeCursor
             if w != 0 then return w
 
     /** Variable weighting (UTS #10 §4) and the case options applied to one element. */
-    private weigh(*self, ce: u32) -> u64
-        val p = primary(ce)
-        val s = secondary(ce)
-        val t = tertiary(ce)
-        val alt = self.opts.alternate
+    private weigh(*self, ce: u128) -> u128
+        val p = wide_primary(ce)
+        val s = wide_secondary(ce)
+        val t = wide_tertiary(ce)
+        val opts = self.w.opts
+        val alt = opts.alternate
+        val low = self.w.tables.variable_low
 
         if p == 0 && s == 0 && t == 0 then return 0
 
         if alt != NonIgnorable
-            if is_variable(ce)
+            val variable = if self.w.custom_variable then p != 0 && (p >> 16) >= low && p <= self.w.variable_top else (ce & 1) != 0
+
+            if variable
                 self.after_variable = true
-                return if alt == Blanked then 0 else u64(p) << 48
+                return if alt == Blanked then 0 else u128(p) << 96
 
             if p == 0 && self.after_variable then return 0
 
@@ -150,14 +190,15 @@ private struct CeCursor
         // quaternary, as the conformance files weigh it; the continuation element of an implicit
         // pair, with no tertiary weight, has none.
         val shifting = alt == Shifted || alt == ShiftTrimmed
-        val q = if !shifting || t == 0 then 0u64 else if p != 0 && p < self.tables.variable_low then 1 else 0xFFFF
-        var w3 = u64(t)
+        val top = 0xFFFF0000u32 | wide_quaternary(ce)
+        val q = if t == 0 then 0u32 elif shifting then (if p != 0 && (p >> 16) < low then 0x10000u32 else top) elif self.w.quaternary then top else 0u32
+        var w3 = u128(t)
 
-        if t != 0 && self.opts.case_first != Off then w3 |= case_rank(t, self.opts.case_first) << 5
+        if t != 0 && opts.case_first != Off then w3 |= case_rank(t >> 16, opts.case_first) << 21
 
-        val wc = if p != 0 && self.opts.case_level then case_rank(t, self.opts.case_first) else 0
+        val wc = if p != 0 && opts.case_level then case_rank(t >> 16, opts.case_first) else 0
 
-        u64(p) | (u64(s) << 16) | (w3 << 32) | (wc << 40) | (q << 48)
+        u128(p) | (u128(s) << 32) | (w3 << 64) | (wc << 88) | (u128(q) << 96)
 
     /** Loads the raw elements of the next unit (one code point, a contraction, or a digit run);
      * false at the end of the text.
@@ -170,21 +211,91 @@ private struct CeCursor
 
         val cp = self.text[self.at]
 
-        if self.opts.numeric && self.tables.digit_value(cp) >= 0
+        if self.w.opts.numeric && self.w.tables.digit_value(cp) >= 0
             self.numeric_run()
             return true
 
-        self.tables.contraction_root(cp) match
+        if self.w.tailored
+            val head = self.w.tail.starts.get(cp)
+            if head.is_some()
+                self.tailored_unit(head.unwrap())
+                return true
+
+        self.w.tables.contraction_root(cp) match
             Some(root) -> self.contract(cp, root)
             None ->
-                push_single(self.tables, cp, self.pending)
+                push_single(self.w.tables, cp, self.pending)
                 self.at += 1
+
+        true
+
+    /** A tailored starter: the entry with the longest matching prefix context and, among those,
+     * the longest contiguous contraction, then extended by unblocked non-starters (S2.1).
+     */
+    private tailored_unit(*self, head: u32)
+        val tail = self.w.tail
+        var best = NoEntry
+        var best_prefix = 0usize
+        var best_len = 0usize
+        var e = head
+
+        while e != NoEntry
+            val entry = tail.entries[usize(e)]
+
+            if self.prefix_matches(entry.prefix) && self.text_matches(entry.cps, self.at)
+                val pl = entry.prefix.len()
+                val cl = entry.cps.len()
+
+                if best == NoEntry || pl > best_prefix || (pl == best_prefix && cl > best_len)
+                    best = e
+                    best_prefix = pl
+                    best_len = cl
+
+            e = entry.next
+
+        if best == NoEntry
+            push_single(self.w.tables, self.text[self.at], self.pending)
+            self.at += 1
+            return
+
+        val end = self.at + best_len
+        var k = end
+        var skipped = false
+        var last_skipped = 0u8
+
+        while k < self.text.len()
+            val c = combining_class(self.text[k])
+            if c == 0 then break
+
+            if !skipped || last_skipped < c
+                val m = tail.extension(head, best, self.text[k])
+                if m != NoEntry
+                    best = m
+                    self.text.remove(k)
+                    continue
+
+            skipped = true
+            last_skipped = c
+            k += 1
+
+        self.pending.extend(tail.entries[usize(best)].ces.view())
+        self.at = end
+
+    private prefix_matches(self, prefix: Buf[u32]) -> bool
+        if prefix.len() > self.at then return false
+        self.text_matches(prefix, self.at - prefix.len())
+
+    private text_matches(self, cps: Buf[u32], from: usize) -> bool
+        if from + cps.len() > self.text.len() then return false
+
+        for i in 0..<cps.len()
+            if self.text[from + i] != cps[i] then return false
 
         true
 
     /** S2.1: the longest contiguous contraction from `cp`, extended by unblocked non-starters. */
     private contract(*self, cp: u32, root: u32)
-        val t = self.tables
+        val t = self.w.tables
         var node = root
         var best = root
         var have = t.node_elements(root).len() > 0
@@ -225,7 +336,7 @@ private struct CeCursor
             last_skipped = c
             k += 1
 
-        self.pending.extend(t.node_elements(best).view())
+        for ce in t.node_elements(best) do self.pending.push(widen(ce))
         self.at = best_end
 
     /** A run of decimal digits (General Category Nd) as one numeric value: an element with the
@@ -235,7 +346,7 @@ private struct CeCursor
      * difference, as in CLDR's numeric ordering.
      */
     private numeric_run(*self)
-        val t = self.tables
+        val t = self.w.tables
         var end = self.at
         while end < self.text.len() && t.digit_value(self.text[end]) >= 0 do end += 1
 
@@ -245,32 +356,41 @@ private struct CeCursor
         val count = end - lead
         val zero = primary(t.elements(0x30)[0])
 
-        self.pending.push(element(zero, 0x20, 0x02, false))
-        self.pending.push(element(if count > 0xFFFE then 0xFFFE else u32(count), 0x20, 0x02, false))
+        self.pending.push(widen(element(zero, 0x20, 0x02, false)))
+        self.pending.push(widen(element(if count > 0xFFFE then 0xFFFE else u32(count), 0x20, 0x02, false)))
 
-        for k in lead..<end do self.pending.push(element(zero + u32(t.digit_value(self.text[k])), 0x20, 0x02, false))
+        for k in lead..<end do self.pending.push(widen(element(zero + u32(t.digit_value(self.text[k])), 0x20, 0x02, false)))
 
         self.at = end
 
-private cursor(nfd: Buf[u32], opts: CollationOptions) -> CeCursor
+private cursor(nfd: Buf[u32], w: Weigher) -> CeCursor
     val text = buf[u32]()
     text.extend(nfd.view())
-    CeCursor(text, 0, buf[u32](), 0, false, opts, root_tables(opts.root))
+    CeCursor(text, 0, buf[u128](), 0, false, w)
+
+/** The unweighed wide elements of an NFD sequence, as the weigher's mappings give them. */
+private[collation] raw_elements(nfd: Buf[u32], w: Weigher) -> Buf[u128]
+    var cur = cursor(nfd, w)
+    val out = buf[u128]()
+
+    while cur.fill() do out.extend(cur.pending.view())
+
+    out
 
 /** One level's non-zero weights of a whole NFD sequence, reversed for a backwards level 2 and
  * trimmed of trailing 0xFFFF for a shift-trimmed level 4.
  */
-private level_weights(nfd: Buf[u32], level: u8, opts: CollationOptions) -> Buf[u32]
-    var cur = cursor(nfd, opts)
+private level_weights(nfd: Buf[u32], level: u8, w: Weigher) -> Buf[u32]
+    var cur = cursor(nfd, w)
     val out = buf[u32]()
 
     loop
-        val w = cur.next()
-        if w == 0 then break
-        val v = level_of(w, level)
+        val x = cur.next()
+        if x == 0 then break
+        val v = level_of(x, level)
         if v != 0 then out.push(v)
 
-    if level == 2 && opts.backwards_secondary
+    if level == 2 && w.opts.backwards_secondary
         var lo = 0usize
         var hi = out.len()
         while lo + 1 < hi
@@ -280,8 +400,8 @@ private level_weights(nfd: Buf[u32], level: u8, opts: CollationOptions) -> Buf[u
             out[hi] = x
             lo += 1
 
-    if level == 4 && opts.alternate == ShiftTrimmed
-        while out.len() > 0 && out[out.len() - 1] == 0xFFFF do out.truncate(out.len() - 1)
+    if level == 4 && w.opts.alternate == ShiftTrimmed
+        while out.len() > 0 && (out[out.len() - 1] >> 16) == 0xFFFF do out.truncate(out.len() - 1)
 
     out
 
@@ -289,12 +409,10 @@ private[collation] push_unit(out: Buf[u8], v: u32)
     out.push(u8(v >> 8))
     out.push(u8(v & 0xFF))
 
-/** The sort key of a code point sequence. Values that are not scalar values (lone surrogates)
- * take implicit weights as unassigned code points, as the conformance files expect.
- */
-sort_key_code_points(cps: []const u32, opts: CollationOptions) -> Buf[u8]
+/** The sort key of a code point sequence under a weigher. */
+private[collation] weigher_key(cps: []const u32, w: Weigher) -> Buf[u8]
     val nfd = nfd_code_points(cps)
-    val lv = levels(opts)
+    val lv = levels(w)
     val out = buf[u8]()
 
     for i in 0..<lv.len()
@@ -304,10 +422,19 @@ sort_key_code_points(cps: []const u32, opts: CollationOptions) -> Buf[u8]
             val units = buf[u32]()
             for cp in nfd do identical_units(units, cp)
             for v in units do push_unit(out, v)
+        elif lv[i] == 5
+            for v in level_weights(nfd, 5, w) do push_unit(out, v)
         else
-            for v in level_weights(nfd, lv[i], opts) do push_unit(out, v)
+            for v in level_weights(nfd, lv[i], w)
+                push_unit(out, v >> 16)
+                if w.wide then push_unit(out, v & 0xFFFF)
 
     out
+
+/** The sort key of a code point sequence. Values that are not scalar values (lone surrogates)
+ * take implicit weights as unassigned code points, as the conformance files expect.
+ */
+sort_key_code_points(cps: []const u32, opts: CollationOptions) -> Buf[u8] = weigher_key(cps, root_weigher(opts))
 
 /** The code points of a string. */
 private[collation] code_points(s: string) -> Buf[u32]
@@ -336,46 +463,49 @@ private compare_lists(a: Buf[u32], b: Buf[u32]) -> int
     if a.len() == b.len() then 0 else if a.len() < b.len() then -1 else 1
 
 /** One level of two NFD sequences, element by element, stopping at the first difference. */
-private compare_level(a: Buf[u32], b: Buf[u32], level: u8, opts: CollationOptions) -> int
-    var ca = cursor(a, opts)
-    var cb = cursor(b, opts)
+private compare_level(a: Buf[u32], b: Buf[u32], level: u8, w: Weigher) -> int
+    var ca = cursor(a, w)
+    var cb = cursor(b, w)
 
     loop
         var wa = 0u32
         var wb = 0u32
 
         loop
-            val w = ca.next()
-            if w == 0 then break
-            wa = level_of(w, level)
+            val x = ca.next()
+            if x == 0 then break
+            wa = level_of(x, level)
             if wa != 0 then break
 
         loop
-            val w = cb.next()
-            if w == 0 then break
-            wb = level_of(w, level)
+            val x = cb.next()
+            if x == 0 then break
+            wb = level_of(x, level)
             if wb != 0 then break
 
         if wa != wb then return if wa < wb then -1 else 1
 
         if wa == 0 then return 0
 
+/** The comparison of two code point sequences under a weigher. */
+private[collation] weigher_compare(a: []const u32, b: []const u32, w: Weigher) -> int
+    val na = nfd_code_points(a)
+    val nb = nfd_code_points(b)
+
+    for l in levels(w)
+        if l == 6 then return compare_lists(na, nb)
+
+        val whole = (l == 2 && w.opts.backwards_secondary) || (l == 4 && w.opts.alternate == ShiftTrimmed)
+        val c = if whole then compare_lists(level_weights(na, l, w), level_weights(nb, l, w)) else compare_level(na, nb, l, w)
+        if c != 0 then return c
+
+    0
+
 /** -1, 0 or 1 as the collation orders two code point sequences: the sign of `compare_keys` on their
  * sort keys, found level by level without building the keys. A backwards level 2 and a
  * shift-trimmed level 4 are read whole, since their order depends on the end of the string.
  */
-compare_code_points(a: []const u32, b: []const u32, opts: CollationOptions) -> int
-    val na = nfd_code_points(a)
-    val nb = nfd_code_points(b)
-
-    for l in levels(opts)
-        if l == 6 then return compare_lists(na, nb)
-
-        val whole =(l == 2 && opts.backwards_secondary) || (l == 4 && opts.alternate == ShiftTrimmed)
-        val c = if whole then compare_lists(level_weights(na, l, opts), level_weights(nb, l, opts)) else compare_level(na, nb, l, opts)
-        if c != 0 then return c
-
-    0
+compare_code_points(a: []const u32, b: []const u32, opts: CollationOptions) -> int = weigher_compare(a, b, root_weigher(opts))
 
 /** -1, 0 or 1 as the collation orders two strings. */
 compare(a: string, b: string, opts: CollationOptions) -> int = compare_code_points(code_points(a).view(), code_points(b).view(), opts)

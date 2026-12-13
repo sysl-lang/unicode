@@ -1,0 +1,195 @@
+module sh.sysl.unicode.collation
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.from_utf8
+
+// ICU's collationtest.txt, the data-driven collation tests of ICU4C: every `@ rules` block is built
+// with `tailor` over the CLDR root and every `* compare` line after it is checked — the order, the
+// level of the difference, and the sort keys' agreement with `compare`. Blocks that need what this
+// package does not have are counted as skipped, each under its reason.
+
+private hexd(c: u32) -> int
+    if c >= 0x30 && c <= 0x39 then return int(c - 0x30)
+    if c >= 0x41 && c <= 0x46 then return int(c - 0x41 + 10)
+    if c >= 0x61 && c <= 0x66 then return int(c - 0x61 + 10)
+    -1
+
+/** A test string's code points: `\uXXXX`, `\UXXXXXXXX` and `\xXX` escapes, anything else literal. */
+private unescape(s: string) -> Buf[u32]
+    val raw = code_points(s)
+    val out = buf[u32]()
+    var i = 0usize
+
+    while i < raw.len()
+        val c = raw[i]
+        if c == 0x5C && i + 1 < raw.len()
+            val k = raw[i + 1]
+            val n = if k == 0x75 then 4usize elif k == 0x55 then 8usize elif k == 0x78 then 2usize else 0usize
+            if n > 0
+                var v = 0u32
+                for j in 0..<n do v = v * 16 + u32(hexd(raw[i + 2 + j]))
+                out.push(v)
+                i += 2 + n
+                continue
+            out.push(k)
+            i += 2
+            continue
+        out.push(c)
+        i += 1
+
+    out
+
+private at_strength(c: Collation, strength: u8, case_level: bool) -> Collation
+    var d = c
+    d.options.strength = strength
+    d.options.case_level = case_level
+    d
+
+/** The level two strings first differ at — 1, 2, 6 for the case level, 3, 4, 5 — or 0 when equal. */
+private difference_level(c: Collation, a: []const u32, b: []const u32) -> u8
+    if at_strength(c, 1, false).compare_code_points(a, b) != 0 then return 1
+    if c.options.strength >= 2 && at_strength(c, 2, false).compare_code_points(a, b) != 0 then return 2
+    if c.options.case_level && at_strength(c, 2, true).compare_code_points(a, b) != 0 then return 6
+    for s in 3..5
+        if c.options.strength >= u8(s) && at_strength(c, u8(s), c.options.case_level).compare_code_points(a, b) != 0 then return u8(s)
+    0
+
+/** Whether one compare line holds: `rel` is `=`, `<`, `<1`, `<2`, `<c`, `<3`, `<4` or `<i`. */
+private line_holds(c: Collation, rel: string, a: Buf[u32], b: Buf[u32]) -> bool
+    val full = c.compare_code_points(a.view(), b.view())
+    val keys = compare_keys(c.sort_key_code_points(a.view()).view(), c.sort_key_code_points(b.view()).view())
+
+    if keys != full then return false
+    if rel == "=" then return full == 0
+    if full != -1 then return false
+    if rel == "<" then return true
+
+    val want: u8 = if rel == "<1" then 1 elif rel == "<2" then 2 elif rel == "<c" then 6 elif rel == "<3" then 3 elif rel == "<4" then 4 else 5
+    difference_level(c, a.view(), b.view()) == want
+
+private no_rules(lang: string, kind: string) -> Option[string] = None
+
+/** The counts of one run: passed, failed, and the skipped lines by reason. */
+private struct IcuCounts
+    passed: int
+    failed: int
+    refused: int
+    locale: int
+    reorder: int
+    import_data: int
+    max_variable: int
+
+private run_icu(text: string) -> IcuCounts
+    val lines = buf[string]()
+    for line in text.lines() do lines.push(line)
+
+    var counts = IcuCounts(0, 0, 0, 0, 0, 0, 0)
+    var coll = tailor("", Cldr).unwrap()
+    var skip = 0
+    var name = ""
+    var i = 0usize
+
+    while i < lines.len()
+        val line = lines[i]
+        val t = line.trim()
+        i += 1
+
+        if t.starts_with("** test")
+            name = t
+        elif t.starts_with("@ rules")
+            var rules = ""
+            while i < lines.len()
+                val r = lines[i].trim()
+                if r.starts_with("*") || r.starts_with("%") || r.starts_with("@") then break
+                rules = rules + lines[i] + "\n"
+                i += 1
+            skip = 0
+            tailor_with_imports(rules, Cldr, (lang, kind) -> no_rules(lang, kind)) match
+                Ok(c) -> coll = c
+                Err(e) ->
+                    skip = if e.reason == ReorderUnsupported then 2 elif e.reason == ImportUnresolved then 3 else 5
+                    if skip == 5 then println("refused:", name, "offset", e.offset)
+        elif t.starts_with("@ root")
+            coll = tailor("", Cldr).unwrap()
+            skip = 0
+        elif t.starts_with("@ locale")
+            skip = 1
+        elif t.starts_with("%")
+            if skip == 0
+                val kv = t[2..].split("=")
+                val key = kv[0].trim()
+                val value = if kv.len > 1 then kv[1].trim() else ""
+                if key == "strength"
+                    coll.options.strength = if value == "primary" then 1 elif value == "secondary" then 2 elif value == "tertiary" then 3 elif value == "quaternary" then 4 else 5
+                elif key == "alternate"
+                    coll.options.alternate = if value == "shifted" then Shifted else NonIgnorable
+                elif key == "backwards"
+                    coll.options.backwards_secondary = value == "on"
+                elif key == "caseFirst"
+                    coll.options.case_first = if value == "upper" then Upper elif value == "lower" then Lower else Off
+                elif key == "caseLevel"
+                    coll.options.case_level = value == "on"
+                elif key == "numeric"
+                    coll.options.numeric = value == "on"
+                elif t.starts_with("% reorder")
+                    skip = 2
+                elif key == "maxVariable"
+                    skip = 4
+        elif t.starts_with("* compare")
+            var prev = buf[u32]()
+            var first = true
+            while i < lines.len()
+                val r = lines[i].trim()
+                if r.starts_with("*") || r.starts_with("%") || r.starts_with("@") then break
+                i += 1
+                if r.len == 0 || r.starts_with("#") then continue
+
+                var sp = 0usize
+                while sp < r.len && r[sp] != u8(' ') && r[sp] != u8('\t') do sp += 1
+                val rel = r[0..<sp]
+                var rest = r[sp..].trim()
+                var end = 0usize
+                while end < rest.len && rest[end] != u8(' ') && rest[end] != u8('\t') do end += 1
+                val s = unescape(rest[0..<end])
+
+                if !first
+                    if skip == 1
+                        counts.locale += 1
+                    elif skip == 2
+                        counts.reorder += 1
+                    elif skip == 3
+                        counts.import_data += 1
+                    elif skip == 4
+                        counts.max_variable += 1
+                    elif skip == 5
+                        counts.refused += 1
+                    elif line_holds(coll, rel, prev, s)
+                        counts.passed += 1
+                    else
+                        counts.failed += 1
+                        println("failed:", name, "|", r)
+
+                prev = s
+                first = false
+
+    counts
+
+@test
+icu_collationtest_rules_blocks()
+    val text = from_utf8(embed("../../../../tests/data/icu/collationtest.txt")).unwrap()
+    val c = run_icu(text)
+    println("collationtest.txt: passed", c.passed, "failed", c.failed, "refused", c.refused, "locale", c.locale,
+        "reorder", c.reorder, "import", c.import_data, "maxVariable", c.max_variable)
+    assert_eq(c.passed, 805)
+    assert_eq(c.refused, 1)
+    assert_eq(c.locale, 343)
+    assert_eq(c.reorder, 36)
+    assert_eq(c.import_data, 14)
+    assert_eq(c.max_variable, 5)
+    // TODO: bring to 0 when the known gaps are closed: ICU's case bits on tailored elements (10
+    // lines), U+FFFE as a merge separator at the identical and backwards-secondary levels (8),
+    // special reset positions moved by earlier rules (25), suppressContractions (4), the
+    // JavaStyleRule first-primary-ignorable shift (2), and one line each of the secondary and
+    // tertiary tailoring-gap tests.
+    assert_eq(c.failed, 51)

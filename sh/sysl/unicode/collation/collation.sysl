@@ -107,6 +107,35 @@ struct RootTables
     /** Whether contraction node `node` has any children. */
     has_children(self, node: u32) -> bool = self.ctr_kids[usize(node)] != 0
 
+    /** The index of contraction node `node`'s first child and how many it has. */
+    private[collation] children(self, node: u32) -> (u32, u32)
+        val kids = self.ctr_kids[usize(node)]
+        (kids >> 8, kids & 0xFF)
+
+    /** The code point that leads to contraction node `k` from its parent. */
+    private[collation] node_code_point(self, k: u32) -> u32 = self.ctr_cp[usize(k)]
+
+    /** Every packed element the tables hold: each single-element entry and each expansion's and
+     * contraction's elements, with repeats.
+     */
+    private[collation] all_elements(self) -> Buf[u32]
+        val out = buf[u32]()
+
+        for v in self.stage2
+            if (v & UcolSingle) != 0 then out.push(v & 0x7FFFFFFF)
+
+        out.extend(self.ces)
+        out
+
+    /** The lowest implicit primary: every primary at or above it is a code point's implicit weight. */
+    private[collation] implicit_floor(self) -> u32
+        var low = UcolUnassignedBase
+
+        for p in self.implicit_prim
+            if p < low then low = p
+
+        low
+
     /** The elements of contraction node `node`; empty when its prefix is not an entry of its own. */
     node_elements(self, node: u32) -> Buf[u32] = self.packed_list(self.ctr_ces[usize(node)])
 

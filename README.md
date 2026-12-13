@@ -96,6 +96,36 @@ The algorithm, in the same module:
 | `compare_keys(a, b) -> int` | `memcmp` order of two keys |
 | `nfd_code_points(cps) -> Buf[u32]` (normalization) | NFD over code points rather than a string |
 
+Tailoring (LDML collation rules, UTS #35 Part 5), in the same module:
+
+| | |
+|---|---|
+| `tailor(rules, root) -> Result[Collation, TailoringError]` | builds a collation from rules; `[import]` is refused |
+| `tailor_with_imports(rules, root, resolver)` | the same, reading `[import lang-u-co-type]` from `resolver(lang, type) -> Option[string]` (`type` is `"standard"` when the tag names none) |
+| `Collation` | `options` (the settings the rules chose, changeable afterwards), `sort_key(s)`, `sort_key_code_points(cps)`, `compare(a, b)`, `compare_code_points(a, b)`, `is_tailored()` |
+| `TailoringError{reason, offset}` | `reason` is a `TailoringReason`; `offset` is a byte offset in the rules (an error inside imported rules is reported at the `[import]`) |
+
+The rules take resets `&`, the relations `<` `<<` `<<<` `<<<<` `=` and the old `;` `,`, the starred
+forms with ranges (`<*a-z`), `[before 1|2|3]`, expansions `/`, prefix contexts `|`, quoting `'…'`
+and `''`, the escapes `\uXXXX` `\UXXXXXXXX` `\xXX` `\x{…}`, comments `#`, every special reset
+position (`[first tertiary ignorable]` … `[last trailing]`, `[top]`, `[variable top]`), and the
+settings `[strength]`, `[alternate]`, `[backwards 2]` (and `@`), `[caseLevel]`, `[caseFirst]`,
+`[numericOrdering]`, `[normalization]` (input is always normalized), `[hiraganaQ]` (accepted, no
+effect), `[maxVariable]`, `[suppressContractions [set]]` and `[optimize [set]]` (no effect).
+`[reorder]` is refused with `ReorderUnsupported`: script reordering is not built. A set is literal
+characters, ranges and nested sets; property sets are refused with `BadSet`.
+
+`TailoringReason`: `ExpectedReset`, `MissingRelation`, `MissingString`, `UnterminatedQuote`,
+`BadEscape`, `BadCharacter`, `BadStarred`, `BadPosition`, `BadSetting`, `BadSettingValue`,
+`BeforeMismatch`, `BeforeIgnorable`, `PrimaryAfterIgnorable`, `QuaternaryAfterIgnorable`,
+`BadPrefix`, `GapOverflow`, `BadSet`, `ImportUnresolved`, `ImportTooDeep`, `ReorderUnsupported`,
+`UnassignedReset`.
+
+Tailored weights are sub-weights: each level's weight is the root weight shifted left 16 bits, and a
+tailoring gives the nodes it places after a root weight that weight plus 1, 2, 3 …, so up to 65,535
+tailored weights fit after any one root weight (`GapOverflow` beyond). A tailored string's mapping is
+keyed by its NFD, so canonically equivalent strings are tailored together.
+
 Input is normalized to NFD first, so canonically equivalent strings always compare equal.
 Contractions take the longest contiguous match, then unblocked non-starters (UTS #10 S2.1).
 
@@ -117,6 +147,10 @@ primary of zero, one whose primary is the count of significant digits, and each 
 the primary of the ASCII digit of its value, all with the common secondary and tertiary weights:
 leading zeros and a digit's script make no difference below the identical level.
 
+A `Collation` that tailored anything writes each weight of levels 1–4 as two units, the root weight
+and then the sub-weight; the case level and the identical level stay one unit each. A collation from
+rules that tailor nothing (settings alone, or no rules) writes the root's keys, byte for byte.
+
 **Stability.** A key depends on the options and on the pinned DUCET version above, nothing else. Keys
 are stable across releases of this package for as long as `ducet_version` is unchanged; a release that
 moves to a new Unicode version changes keys, says so in its notes, and stored keys (an index) must be
@@ -124,9 +158,9 @@ rebuilt. Keys made with different options are not comparable with each other.
 
 ## Planned
 
-- **A tailoring engine** over the CLDR root: LDML rule syntax (UTS #35 Part 5 — resets, the
-  relations and their starred forms, `[before n]`, expansions, contexts, `[import]` and the
-  settings), with a typed error carrying a reason and an offset.
+- **Tailoring, the rest of ICU's behaviour**: case bits on tailored elements (ICU's `setCaseBits`),
+  U+FFFE as a merge separator at the identical and backwards-secondary levels, special reset
+  positions that earlier rules have moved, and a `maxVariable` change on a built `Collation`.
 - **Per-locale tailorings** from CLDR, and a `collator(locale)` entry point reading BCP 47 `-u-`
   keywords (`co`, `ks`, `ka`, `kb`, `kc`, `kf`, `kn`, `kr`, `kv`).
 - **Script reordering** (`kr`), and **case bits exactly as CLDR's FractionalUCA assigns them** for
