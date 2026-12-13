@@ -1,0 +1,363 @@
+module sh.sysl.unicode.collation
+
+import sysl.buf.{Buf, buf}
+import sh.sysl.unicode.normalization.{combining_class, nfd_code_points}
+
+// The Unicode Collation Algorithm (UTS #10) over the DUCET root: NFD, collation elements with the
+// longest contiguous and discontiguous contraction match (S2.1), implicit weights, variable
+// weighting, sort keys, and a comparison that stops at the first difference.
+//
+// A sort key is a byte string whose `memcmp` order is the collation order. Each level's non-zero
+// weights are written as 16-bit big-endian units, in the order 1, 2, case level, 3, 4, with the
+// unit 0x0000 between levels. Every weight is non-zero, so a string that is a prefix of another at
+// some level sorts first there.
+
+/** How variable collation elements (DUCET's `*`: spaces, punctuation, most symbols) are weighted.
+ * `NonIgnorable` weighs them like letters; `Shifted` moves their primary to level 4 and ignores
+ * them at levels 1–3, as it does any ignorable that follows one; `Blanked` drops them entirely;
+ * `ShiftTrimmed` is `Shifted` with trailing level-4 weights of 0xFFFF removed.
+ */
+enum Alternate
+    NonIgnorable
+    Shifted
+    Blanked
+    ShiftTrimmed
+
+/** Which case sorts first at the tertiary level (`kf`); `Off` leaves DUCET's order, lower first. */
+enum CaseFirst
+    Off
+    Upper
+    Lower
+
+/** The settings of one collation.
+ *
+ * - `strength`: the levels compared, 1 (base letters) to 4 (variable elements under `Shifted`).
+ * - `alternate`: variable weighting, `Alternate`.
+ * - `backwards_secondary` (`kb`): level 2 compared from the end of the string, as French does.
+ * - `case_level` (`kc`): a level between 2 and 3 holding only the case of each primary element,
+ *   1 for lower or uncased, 2 for upper (reversed by `case_first == Upper`).
+ * - `case_first` (`kf`): the case rank placed above each tertiary weight.
+ * - `numeric` (`kn`): runs of decimal digits compare by numeric value; leading zeros are ignored.
+ */
+struct CollationOptions
+    strength: u8
+    alternate: Alternate
+    backwards_secondary: bool
+    case_level: bool
+    case_first: CaseFirst
+    numeric: bool
+
+/** UTS #10's defaults: tertiary strength, non-ignorable, no options. */
+collation_options() -> CollationOptions = CollationOptions(3, NonIgnorable, false, false, Off, false)
+
+/** The DUCET tertiary weights of upper-case forms (UTS #10 Table 17's upper-case rows). */
+private is_upper_tertiary(t: u32) -> bool = t match
+    0x08 | 0x09 | 0x0A | 0x0B | 0x0C | 0x0E | 0x11 | 0x12 | 0x1D -> true
+    _ -> false
+
+/** The case rank of tertiary weight `t` under `case_first`: 1 sorts before 2. */
+private case_rank(t: u32, first: CaseFirst) -> u64
+    val upper = is_upper_tertiary(t)
+    if first == Upper then (if upper then 1 else 2) else (if upper then 2 else 1)
+
+/** The elements of a code point standing alone: its DUCET entry, or its implicit weights. */
+private push_single(cp: u32, out: Buf[u32])
+    val e = elements(cp)
+    if e.len() > 0 then out.extend(e.view()) else out.extend(implicit_elements(cp).view())
+
+/** The level codes an options value compares, in key order; 5 is the case level. */
+private levels(opts: CollationOptions) -> Buf[u8]
+    val lv = buf[u8]()
+    lv.push(1)
+    if opts.strength >= 2 then lv.push(2)
+    if opts.case_level then lv.push(5)
+    if opts.strength >= 3 then lv.push(3)
+    if opts.strength >= 4 && (opts.alternate == Shifted || opts.alternate == ShiftTrimmed) then lv.push(4)
+    lv
+
+/** One level's weight of a weighed element: `w1 | w2 << 16 | w3 << 32 | wc << 40 | w4 << 48`. */
+private level_of(w: u64, level: u8) -> u32 = level match
+    1 -> u32(w & 0xFFFF)
+    2 -> u32((w >> 16) & 0xFFFF)
+    3 -> u32((w >> 32) & 0xFF)
+    5 -> u32((w >> 40) & 0xFF)
+    _ -> u32(w >> 48)
+
+/** Walks the collation elements of one NFD code point sequence and weighs each for its options,
+ * producing only as much as is asked for.
+ */
+private struct CeCursor
+    text: Buf[u32]
+    at: usize
+    pending: Buf[u32]
+    next_pending: usize
+    after_variable: bool
+    opts: CollationOptions
+
+    /** The next weighed element with any non-zero weight, or 0 at the end. */
+    next(*self) -> u64
+        loop
+            if self.next_pending >= self.pending.len()
+                if !self.fill() then return 0
+                continue
+
+            val w = self.weigh(self.pending[self.next_pending])
+            self.next_pending += 1
+
+            if w != 0 then return w
+
+    /** Variable weighting (UTS #10 §4) and the case options applied to one element. */
+    private weigh(*self, ce: u32) -> u64
+        val p = primary(ce)
+        val s = secondary(ce)
+        val t = tertiary(ce)
+        val alt = self.opts.alternate
+
+        if p == 0 && s == 0 && t == 0 then return 0
+
+        if alt != NonIgnorable
+            if is_variable(ce)
+                self.after_variable = true
+                return if alt == Blanked then 0 else u64(p) << 48
+
+            if p == 0 && self.after_variable then return 0
+
+            if p != 0 then self.after_variable = false
+
+        // A primary below every variable one (U+FFFE's, the merge separator) keeps the lowest
+        // quaternary, as the conformance files weigh it; the continuation element of an implicit
+        // pair, with no tertiary weight, has none.
+        val shifting = alt == Shifted || alt == ShiftTrimmed
+        val q = if !shifting || t == 0 then 0u64 else if p != 0 && p < variable_low then 1 else 0xFFFF
+        var w3 = u64(t)
+
+        if t != 0 && self.opts.case_first != Off then w3 |= case_rank(t, self.opts.case_first) << 5
+
+        val wc = if p != 0 && self.opts.case_level then case_rank(t, self.opts.case_first) else 0
+
+        u64(p) | (u64(s) << 16) | (w3 << 32) | (wc << 40) | (q << 48)
+
+    /** Loads the raw elements of the next unit (one code point, a contraction, or a digit run);
+     * false at the end of the text.
+     */
+    private fill(*self) -> bool
+        self.pending.clear()
+        self.next_pending = 0
+
+        if self.at >= self.text.len() then return false
+
+        val cp = self.text[self.at]
+
+        if self.opts.numeric && digit_value(cp) >= 0
+            self.numeric_run()
+            return true
+
+        contraction_root(cp) match
+            Some(root) -> self.contract(cp, root)
+            None ->
+                push_single(cp, self.pending)
+                self.at += 1
+
+        true
+
+    /** S2.1: the longest contiguous contraction from `cp`, extended by unblocked non-starters. */
+    private contract(*self, cp: u32, root: u32)
+        var node = root
+        var best = root
+        var have = node_elements(root).len() > 0
+        var best_end = self.at + 1
+        var j = self.at + 1
+
+        while j < self.text.len() && has_children(node)
+            val next = contraction_child(node, self.text[j])
+            if next.is_none() then break
+            node = next.unwrap()
+            j += 1
+            if node_elements(node).len() > 0
+                best = node
+                best_end = j
+                have = true
+
+        if !have
+            push_single(cp, self.pending)
+            self.at += 1
+            return
+
+        var k = best_end
+        var skipped = false
+        var last_skipped = 0u8
+
+        while k < self.text.len() && has_children(best)
+            val c = combining_class(self.text[k])
+            if c == 0 then break
+
+            if !skipped || last_skipped < c
+                val m = contraction_child(best, self.text[k])
+                if m.is_some() && node_elements(m.unwrap()).len() > 0
+                    best = m.unwrap()
+                    self.text.remove(k)
+                    continue
+
+            skipped = true
+            last_skipped = c
+            k += 1
+
+        self.pending.extend(node_elements(best).view())
+        self.at = best_end
+
+    /** A run of decimal digits as one numeric value: a marker element with the primary of zero,
+     * one whose primary is the count of significant digits, then the significant digits.
+     */
+    private numeric_run(*self)
+        var end = self.at
+        while end < self.text.len() && digit_value(self.text[end]) >= 0 do end += 1
+
+        var lead = self.at
+        while lead + 1 < end && digit_value(self.text[lead]) == 0 do lead += 1
+
+        val first = elements(self.text[self.at])[0]
+        val count = end - lead
+        val zero = primary(elements(0x30)[0])
+
+        self.pending.push(element(zero, secondary(first), tertiary(first), false))
+        self.pending.push(element(if count > 0xFFFE then 0xFFFE else u32(count), 0, 0, false))
+
+        for k in lead..<end
+            val e = elements(self.text[k])[0]
+            self.pending.push(element(primary(e), secondary(e), tertiary(e), false))
+
+        self.at = end
+
+/** The decimal digit value of a code point whose only element carries the primary of an ASCII
+ * digit (DUCET gives every script's digits those primaries), or -1.
+ */
+private digit_value(cp: u32) -> int
+    if is_contraction_starter(cp) then return -1
+
+    val e = elements(cp)
+    if e.len() != 1 then return -1
+
+    val p = primary(e[0])
+    val zero = primary(elements(0x30)[0])
+
+    if p >= zero && p <= zero + 9 then int(p - zero) else -1
+
+private cursor(nfd: Buf[u32], opts: CollationOptions) -> CeCursor
+    val text = buf[u32]()
+    text.extend(nfd.view())
+    CeCursor(text, 0, buf[u32](), 0, false, opts)
+
+/** One level's non-zero weights of a whole NFD sequence, reversed for a backwards level 2 and
+ * trimmed of trailing 0xFFFF for a shift-trimmed level 4.
+ */
+private level_weights(nfd: Buf[u32], level: u8, opts: CollationOptions) -> Buf[u32]
+    var cur = cursor(nfd, opts)
+    val out = buf[u32]()
+
+    loop
+        val w = cur.next()
+        if w == 0 then break
+        val v = level_of(w, level)
+        if v != 0 then out.push(v)
+
+    if level == 2 && opts.backwards_secondary
+        var lo = 0usize
+        var hi = out.len()
+        while lo + 1 < hi
+            hi -= 1
+            val x = out[lo]
+            out[lo] = out[hi]
+            out[hi] = x
+            lo += 1
+
+    if level == 4 && opts.alternate == ShiftTrimmed
+        while out.len() > 0 && out[out.len() - 1] == 0xFFFF do out.truncate(out.len() - 1)
+
+    out
+
+private[collation] push_unit(out: Buf[u8], v: u32)
+    out.push(u8(v >> 8))
+    out.push(u8(v & 0xFF))
+
+/** The sort key of a code point sequence. Values that are not scalar values (lone surrogates)
+ * take implicit weights as unassigned code points, as the conformance files expect.
+ */
+sort_key_code_points(cps: []const u32, opts: CollationOptions) -> Buf[u8]
+    val nfd = nfd_code_points(cps)
+    val lv = levels(opts)
+    val out = buf[u8]()
+
+    for i in 0..<lv.len()
+        if i > 0 then push_unit(out, 0)
+        for v in level_weights(nfd, lv[i], opts) do push_unit(out, v)
+
+    out
+
+/** The code points of a string. */
+private code_points(s: string) -> Buf[u32]
+    val out = buf[u32]()
+    for ch in s.chars do out.push(u32(ch))
+    out
+
+/** The sort key of `s`: `memcmp` order of two keys made with the same options is `compare`'s order. */
+sort_key(s: string, opts: CollationOptions) -> Buf[u8] = sort_key_code_points(code_points(s).view(), opts)
+
+/** -1, 0 or 1 as `memcmp` orders two byte strings. */
+compare_keys(a: []const u8, b: []const u8) -> int
+    val n = if a.len < b.len then a.len else b.len
+
+    for i in 0..<n
+        if a[i] != b[i] then return if a[i] < b[i] then -1 else 1
+
+    if a.len == b.len then 0 else if a.len < b.len then -1 else 1
+
+private compare_lists(a: Buf[u32], b: Buf[u32]) -> int
+    val n = if a.len() < b.len() then a.len() else b.len()
+
+    for i in 0..<n
+        if a[i] != b[i] then return if a[i] < b[i] then -1 else 1
+
+    if a.len() == b.len() then 0 else if a.len() < b.len() then -1 else 1
+
+/** One level of two NFD sequences, element by element, stopping at the first difference. */
+private compare_level(a: Buf[u32], b: Buf[u32], level: u8, opts: CollationOptions) -> int
+    var ca = cursor(a, opts)
+    var cb = cursor(b, opts)
+
+    loop
+        var wa = 0u32
+        var wb = 0u32
+
+        loop
+            val w = ca.next()
+            if w == 0 then break
+            wa = level_of(w, level)
+            if wa != 0 then break
+
+        loop
+            val w = cb.next()
+            if w == 0 then break
+            wb = level_of(w, level)
+            if wb != 0 then break
+
+        if wa != wb then return if wa < wb then -1 else 1
+
+        if wa == 0 then return 0
+
+/** -1, 0 or 1 as the collation orders two code point sequences: the sign of `compare_keys` on their
+ * sort keys, found level by level without building the keys. A backwards level 2 and a
+ * shift-trimmed level 4 are read whole, since their order depends on the end of the string.
+ */
+compare_code_points(a: []const u32, b: []const u32, opts: CollationOptions) -> int
+    val na = nfd_code_points(a)
+    val nb = nfd_code_points(b)
+
+    for l in levels(opts)
+        val whole = (l == 2 && opts.backwards_secondary) || (l == 4 && opts.alternate == ShiftTrimmed)
+        val c = if whole then compare_lists(level_weights(na, l, opts), level_weights(nb, l, opts)) else compare_level(na, nb, l, opts)
+        if c != 0 then return c
+
+    0
+
+/** -1, 0 or 1 as the collation orders two strings. */
+compare(a: string, b: string, opts: CollationOptions) -> int = compare_code_points(code_points(a).view(), code_points(b).view(), opts)

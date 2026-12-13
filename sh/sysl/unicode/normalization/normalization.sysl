@@ -131,6 +131,18 @@ nfkc(s: string) -> string = normalize(s, Nfkc)
 
 nfkd(s: string) -> string = normalize(s, Nfkd)
 
+/** The canonical decomposition (NFD) of a code point sequence. Values that are not scalar values
+ * (surrogates, anything past U+10FFFF) have no decomposition and combining class 0, so they pass
+ * through as starters.
+ */
+nfd_code_points(cps: []const u32) -> Buf[u32]
+    val xs = buf[u32]()
+
+    for cp in cps do decompose_into(cp, false, xs)
+
+    canonical_order(xs)
+    xs
+
 /** Full normalization with no quick-check shortcut: decompose, order the marks, and compose for
  * the composed forms.
  */

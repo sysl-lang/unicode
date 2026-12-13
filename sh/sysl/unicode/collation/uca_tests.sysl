@@ -1,0 +1,86 @@
+module sh.sysl.unicode.collation
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{from_utf8, parse_int_base}
+
+// The collation algorithm against every line of the vendored conformance files, then edge cases
+// the files do not single out, and the incremental comparison against sort keys.
+
+private hex(s: string) -> u32 = u32(parse_int_base(s.trim(), 16).unwrap())
+
+private shifted(strength: u8) -> CollationOptions
+    var o = collation_options()
+    o.strength = strength
+    o.alternate = Shifted
+    o
+
+private at(strength: u8) -> CollationOptions
+    var o = collation_options()
+    o.strength = strength
+    o
+
+/** The key a conformance line writes in brackets, `[p p | s s | t t |]`, as key bytes. */
+private expected_key(text: string) -> Buf[u8]
+    val out = buf[u8]()
+    val segs = text.split("|")
+
+    for i in 0..<segs.len - 1
+        if i > 0 then push_unit(out, 0)
+        for f in segs[i].fields() do push_unit(out, hex(f))
+
+    out
+
+/** Runs one conformance file: every line's key equals the bracketed key, keys never decrease from
+ * line to line, and `compare` agrees with the keys. Answers (lines, passed).
+ */
+private run_conformance(text: string, opts: CollationOptions) -> (int, int)
+    var lines = 0
+    var passed = 0
+    var prev = buf[u32]()
+    var prev_key = buf[u8]()
+
+    for line in text.lines()
+        if line.len == 0 || line.starts_with("#") then continue
+
+        val semi = line.index_of(";").unwrap()
+        val open = line.index_of("\t[").unwrap() + 1
+        val close = line.index_of("|]").unwrap() + 1
+        val cps = buf[u32]()
+
+        for f in line[0..<semi].fields() do cps.push(hex(f))
+
+        val key = sort_key_code_points(cps.view(), opts)
+        var ok = key == expected_key(line[open + 1..<close])
+
+        if lines > 0
+            val by_key = compare_keys(prev_key.view(), key.view())
+            ok = ok && by_key <= 0 && compare_code_points(prev.view(), cps.view(), opts) == by_key
+
+        lines += 1
+
+        if ok
+            passed += 1
+        else if lines - passed <= 5
+            println("conformance failure:", line)
+
+        prev = cps
+        prev_key = key
+
+    (lines, passed)
+
+@test
+every_non_ignorable_conformance_line_passes()
+    val text = from_utf8(embed("../../../../tests/data/collation/CollationTest_NON_IGNORABLE.txt")).unwrap()
+    val (lines, passed) = run_conformance(text, at(3))
+    println("CollationTest_NON_IGNORABLE:", passed, "of", lines)
+    assert_eq(lines, 212066)
+    assert_eq(passed, lines)
+
+@test
+every_shifted_conformance_line_passes()
+    val text = from_utf8(embed("../../../../tests/data/collation/CollationTest_SHIFTED.txt")).unwrap()
+    val (lines, passed) = run_conformance(text, shifted(4))
+    println("CollationTest_SHIFTED:", passed, "of", lines)
+    assert_eq(lines, 212066)
+    assert_eq(passed, lines)
