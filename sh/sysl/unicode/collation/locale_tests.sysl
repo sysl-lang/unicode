@@ -510,6 +510,26 @@ one_option_keeps_the_locales_others()
     assert_eq(with("ru", o, "\u{44F}", "a"), -1)
 
 @test
+one_option_keeps_the_tags_keywords()
+    val tag = "en-u-ka-shifted-kb-kc-kf-upper-kn-kr-grek-ks-level1-kv-currency"
+    val plain = coll(tag).options
+    var o = locale_options()
+    o.strength = Some(2)
+    val c = collator_with(tag, o).unwrap()
+    assert_eq(c.options.strength, 2u8)
+    assert(c.options.alternate == Shifted && plain.alternate == Shifted)
+    assert(c.options.backwards_secondary && plain.backwards_secondary)
+    assert(c.options.case_level && plain.case_level)
+    assert(c.options.case_first == Upper && plain.case_first == Upper)
+    assert(c.options.numeric && plain.numeric)
+    assert(c.options.max_variable == Currency && plain.max_variable == Currency)
+    assert(c.options.reorder.is_reordered() && plain.reorder.is_reordered())
+    // And the strength, when another option is the one set.
+    o = locale_options()
+    o.numeric = Some(false)
+    assert_eq(collator_with(tag, o).unwrap().options.strength, 1u8)
+
+@test
 the_caller_wins_over_the_keyword_and_the_keyword_over_the_tailoring()
     val none = locale_options()
     assert_eq(with("da", none, "A", "a"), -1)

@@ -587,7 +587,7 @@ assertions and the entry counts in the tests, and run `sysl test .`.
 
 ## Tests
 
-`sysl test .` runs 314 tests. For normalization: every line of the vendored
+`sysl test .` runs 315 tests. For normalization: every line of the vendored
 `NormalizationTest.txt` (18.0.0) with all of its invariants and every unlisted code point, random text
 checked against a reference canonical ordering, the quick check against full normalization, Hangul,
 composition exclusions, the surrogate and table boundaries, and each malformed-UTF-8 case. For the
@@ -618,7 +618,7 @@ grandfathered tags, case and `_`, unknown and private-use tags, extensions, ever
 with its offset; each `-u-` keyword with its valid and invalid values, a key with no value, a
 repeated key, unknown keys; `default` in `kr` and on a built `Collation`; ICU's case level and
 case-first ranks; the root's free gap and Han tailored there moving with `[reorder Hani]`. `collator_with`:
-each option alone, one option with the locale's others kept, the caller over the keyword over the
+each option alone, one option with the locale's others and the tag's keywords kept, the caller over the keyword over the
 tailoring, an irregular tag, a strength out of range.
 
 For `unihan`: all 101,997 Han characters of the `[radical …]` lines in the file's order in each of the three
