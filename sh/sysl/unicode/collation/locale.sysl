@@ -74,7 +74,7 @@ private alias_of(key: string) -> Option[string]
         if lcol_alias_key[i].eq_fold(key) then return Some(lcol_alias_value[i])
     None
 
-private likely_script(key: string, keys: []const string, scripts: []const string) -> string
+private[collation] likely_script(key: string, keys: []const string, scripts: []const string) -> string
     for i in 0..<keys.len
         if keys[i] == key then return scripts[i]
     ""
@@ -215,8 +215,10 @@ private[collation] lookup_id(p: ParsedTag, likely_keys: []const string, likely_s
     if lang == "und" || lang == "root" then return "root"
 
     val own = likely_script(lang, likely_keys, likely_scripts)
-    if script.len == 0 && region.len > 0 then script = likely_script(lang + "_" + region, likely_keys, likely_scripts)
-    if script == own then script = ""
+    val regional = if region.len > 0 then likely_script(lang + "_" + region, likely_keys, likely_scripts) else ""
+    if script.len == 0 then script = regional
+    // The language's own script says something where the region has another: `yue-Hant-CN`.
+    if script == own && (regional.len == 0 || regional == own) then script = ""
 
     var id = lang
     if script.len > 0 then id = id + "_" + script

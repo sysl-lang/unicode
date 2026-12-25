@@ -33,7 +33,6 @@ enum IndexGroup
 
 /** One stretch of the primary order: from `key`, its least primary sort key, to the next bucket's. */
 private struct IndexBucket
-    lower: string
     key: Buf[u8]
     /** The heading of the texts in it, an index into the labels; -1 for none. */
     label: int
@@ -61,11 +60,12 @@ struct AlphabeticIndex
         var lo = 0usize
         var hi = self.buckets.len()
 
-        while lo < hi
+        // The first bucket's key is empty, so every text is at or above it.
+        while lo + 1 < hi
             val mid = (lo + hi) / 2
-            if compare_keys(key.view(), self.buckets[mid].key.view()) < 0 then hi = mid else lo = mid + 1
+            if compare_keys(key.view(), self.buckets[mid].key.view()) < 0 then hi = mid else lo = mid
 
-        if lo > 0 && self.buckets[lo - 1].label >= 0 then return Letter(self.headings[usize(self.buckets[lo - 1].label)])
+        if self.buckets[lo].label >= 0 then return Letter(self.headings[usize(self.buckets[lo].label)])
 
         group_without_heading(cps, self.plain)
 
@@ -88,9 +88,6 @@ private nfd_of(cps: Buf[u32]) -> Buf[u32] = nfd_code_points(cps.view())
 
 /** The starter of a Chinese tailoring's label contractions: U+FDD0 A, U+FDD0 U+2801. */
 private const LabelBase: u32 = 0xFDD0
-
-/** The starter of the root's script boundaries: U+FDD1 and a script's sample character. */
-private const ScriptBase: u32 = 0xFDD1
 
 private string_of(cps: []const u32) -> string
     var sb = str_builder()
@@ -146,14 +143,22 @@ private lower_bound(xs: Buf[Candidate], key: Buf[u8]) -> usize
         if compare_keys(xs[mid].key.view(), key.view()) < 0 then lo = mid + 1 else hi = mid
     lo
 
-/** The root's script boundaries under a weigher, sorted; the last is that of unassigned code points. */
+/** The primary keys at which the root's scripts begin, as the weigher reorders them, sorted; the last
+ * is that of unassigned code points. They come from the groups' first primaries and not from the
+ * root's `U+FDD1 x` contractions, since Hangul's x decomposes and never forms one.
+ * Han begins at the free gap below its boundary, where the Chinese tailorings place their labels.
+ */
 private script_boundaries(w: Weigher) -> Buf[Candidate]
     val out = buf[Candidate]()
-    for k in 0..<ccol_group_char.len
+    val (gap_low, gap_high) = root_gap(w.tables)
+    for k in 0..<ccol_group_start.len
         if ccol_group_kind[k] != 0 then continue
-        val cps = [ScriptBase, ccol_group_char[k]]
-        val key = weigher_key(cps[..], w)
-        out.insert(lower_bound(out, key), Candidate(string_of(cps[..]), key))
+        val start = if ccol_group_start[k] == gap_high then gap_low else ccol_group_start[k]
+        val p = w.reorder_primary(start << 16)
+        val key = buf[u8]()
+        push_unit(key, p >> 16)
+        if w.wide then push_unit(key, p & 0xFFFF)
+        out.insert(lower_bound(out, key), Candidate("", key))
     out
 
 /** The labels a Chinese tailoring holds, with A to Z when they are pinyin letters; empty for
@@ -173,6 +178,10 @@ private tailored_labels(c: Collation) -> Buf[string]
 
 private is_capital(cp: u32) -> bool = cp >= 0x41 && cp <= 0x5A
 
+/** Which letter, 0 for A, a tailoring's pinyin label stands for; -1 for any other label. */
+private pinyin_letter(cps: Buf[u32]) -> int =
+    if cps.len() == 2 && cps[0] == LabelBase && is_capital(cps[1]) then int(cps[1] - 0x41) else -1
+
 /** CLDR's index characters for a parsed tag, inherited along its chain of parents. */
 private locale_labels(p: ParsedTag) -> Buf[string]
     val out = buf[string]()
@@ -187,13 +196,14 @@ private locale_labels(p: ParsedTag) -> Buf[string]
     out
 
 /** The parent of a locale id in CLDR's main data: its parent locale; root for a language with a
- * script that is not its likely one, which `lookup_id` has dropped; else its truncation.
+ * script that is not its likely one; else its truncation.
  */
 private index_parent(id: string) -> string
     for i in 0..<lidx_parent_key.len
         if lidx_parent_key[i] == id then return lidx_parent_value[i]
     val parts = split(id, "_")
-    if parts.len == 2 && parts[1].len == 4 && parts[1][0] > u8('9') then return "root"
+    if parts.len == 2 && parts[1].len == 4 && parts[1][0] > u8('9')
+        return if likely_script(parts[0], lidx_likely_key[..], lidx_likely_script[..]) == parts[1] then parts[0] else "root"
     id.last_index_of("_") match
         Some(k) -> id[0..<k]
         None -> "root"
@@ -246,35 +256,40 @@ alphabetic_index(tag: string) -> Result[AlphabeticIndex, LocaleError]
     val chosen = chosen_labels(if own.is_empty() then locale_labels(p) else own, scripts, w)
 
     val headings = buf[string]()
+    // The first bucket holds all that sorts before the first label.
     val buckets = buf[IndexBucket]()
-    // The headings A to Z, which a pinyin label's texts stand under.
+    buckets.push(IndexBucket(buf[u8](), -1, false))
+    // Each label's heading. A pinyin label opens a bucket of its own, but its texts stand under the
+    // Latin letter, or under the letter before where the index has no such one.
     val capitals = buf[int]()
+    val heading_of = buf[int]()
     for k in 0..<26 do capitals.push(-1)
+    for c in chosen
+        val cps = code_points(c.text)
+        if pinyin_letter(cps) >= 0
+            heading_of.push(-1)
+            continue
+        if cps.len() == 1 && is_capital(cps[0]) then capitals[usize(cps[0] - 0x41)] = int(headings.len())
+        heading_of.push(int(headings.len()))
+        headings.push(shown_label(c.text))
+    for i in 0..<chosen.len()
+        for k in 0..pinyin_letter(code_points(chosen[i].text))
+            if capitals[usize(k)] >= 0 then heading_of[i] = capitals[usize(k)]
+
     var script = 0usize
 
-    for c in chosen
+    for i in 0..<chosen.len()
+        val c = chosen[i]
         // A label past the end of its predecessor's script opens after a stretch with no heading.
         var skipped = 0
         while compare_keys(c.key.view(), scripts[script].key.view()) >= 0
             script += 1
             skipped += 1
-        if skipped > 1 && !buckets.is_empty()
-            buckets.push(IndexBucket("", scripts[script - skipped].key, -1, false))
+        if skipped > 1 && i > 0
+            buckets.push(IndexBucket(scripts[script - skipped].key, -1, false))
 
-        val cps = code_points(c.text)
-        val from_tailoring = cps[0] == LabelBase
-        val multiple = !from_tailoring && has_multiple_primaries(c.text, w)
-        var heading = int(headings.len())
-
-        if from_tailoring && cps.len() == 2 && is_capital(cps[1])
-            var letter = -1
-            for k in 0..usize(cps[1] - 0x41)
-                if capitals[k] >= 0 then letter = capitals[k]
-            if letter >= 0 then heading = letter
-
-        if heading == int(headings.len()) then headings.push(shown_label(c.text))
-        if cps.len() == 1 && is_capital(cps[0]) then capitals[usize(cps[0] - 0x41)] = heading
-        buckets.push(IndexBucket(c.text, c.key, heading, multiple))
+        val multiple = code_points(c.text)[0] != LabelBase && has_multiple_primaries(c.text, w)
+        buckets.push(IndexBucket(c.key, heading_of[i], multiple))
 
         // A digraph with several primaries holds only the texts that start with it: what follows
         // them stands under the letter before it, as Sci does under S after Sch.
@@ -287,10 +302,10 @@ alphabetic_index(tag: string) -> Result[AlphabeticIndex, LocaleError]
                 if !before.multiple
                     val limit = code_points(c.text)
                     limit.push(0xFFFF)
-                    buckets.push(IndexBucket("", weigher_key(limit.view(), w), before.label, true))
+                    buckets.push(IndexBucket(weigher_key(limit.view(), w), before.label, true))
                     break
 
-    if !buckets.is_empty() then buckets.push(IndexBucket("", scripts[script].key, -1, false))
+    if !chosen.is_empty() then buckets.push(IndexBucket(scripts[script].key, -1, false))
 
     Ok(AlphabeticIndex(coll, headings, buckets, w, at_primary.weigher()))
 
