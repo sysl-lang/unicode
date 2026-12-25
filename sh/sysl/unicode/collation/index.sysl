@@ -1,0 +1,303 @@
+module sh.sysl.unicode.collation
+
+import sysl.buf.{Buf, buf}
+import sysl.text.{char_from_u32, split, str_builder}
+import sh.sysl.unicode.normalization.{nfd_code_points, nfkd}
+import sh.sysl.unicode.collation.cldr.*
+import sh.sysl.unicode.collation.indexchars.*
+
+// Index headings (UTS #35 Part 5, "Index Characters"): the letters a language's index is divided
+// under, and the one a text stands under. Å stands under A in English and under Å in Swedish.
+//
+// The algorithm is that of ICU's AlphabeticIndex. The candidate labels are CLDR's index characters
+// for the locale or, for a Chinese collation, the labels its tailoring holds as contractions of
+// U+FDD0. They are sorted by the locale's collation at primary strength. A candidate that sorts
+// outside the scripts is dropped, as is a digraph that sorts as its letters do, and of candidates
+// with equal primaries the simplest is kept. Each label then opens a bucket that reaches to the
+// next label, or to the end of its script; a text's bucket is found by its primary sort key.
+
+/** Where a text stands in an index.
+ *
+ * - `Letter`: under the heading `label`, one of the index's `labels`.
+ * - `Digit`: under no heading, and its first weight is a digit's, of any script.
+ * - `Symbol`: under no heading, and its first weight is that of a space, a punctuation mark, a
+ *   symbol or a currency sign; also a text with no primary weight at all, the empty one among them.
+ * - `Other`: under no heading, and it starts with a letter the index has none for: one of another
+ *   script, or one that sorts before the first label of its own.
+ */
+enum IndexGroup
+    Letter(label: string)
+    Digit
+    Symbol
+    Other
+
+/** One stretch of the primary order: from `key`, its least primary sort key, to the next bucket's. */
+private struct IndexBucket
+    lower: string
+    key: Buf[u8]
+    /** The heading of the texts in it, an index into the labels; -1 for none. */
+    label: int
+    /** Whether the label's own weights are more than one primary, as a digraph's are. */
+    multiple: bool
+
+/** An index for one locale, built once by `alphabetic_index` and then asked for each text. */
+struct AlphabeticIndex
+    /** The locale's collation, the order to sort an index's entries in. */
+    collation: Collation
+    private headings: Buf[string]
+    private buckets: Buf[IndexBucket]
+    /** The collation at primary strength. */
+    private primary: Weigher
+    /** The same with digits weighed one by one, which tells what kind of text has no heading. */
+    private plain: Weigher
+
+    /** The headings, in the collation's order. */
+    labels(self) -> []const string = self.headings.view()
+
+    /** Where `s` stands. */
+    group(self, s: string) -> IndexGroup
+        val cps = code_points(s)
+        val key = weigher_key(cps.view(), self.primary)
+        var lo = 0usize
+        var hi = self.buckets.len()
+
+        while lo < hi
+            val mid = (lo + hi) / 2
+            if compare_keys(key.view(), self.buckets[mid].key.view()) < 0 then hi = mid else lo = mid + 1
+
+        if lo > 0 && self.buckets[lo - 1].label >= 0 then return Letter(self.headings[usize(self.buckets[lo - 1].label)])
+
+        group_without_heading(cps, self.plain)
+
+/** The kind of a text that has no heading, by its first primary weight. */
+private group_without_heading(cps: Buf[u32], w: Weigher) -> IndexGroup
+    for ce in raw_elements(nfd_of(cps), w)
+        val p = wide_primary(ce)
+        if p == 0 || (w.opts.alternate != NonIgnorable && p <= w.variable_top) then continue
+
+        // The reorder groups are in ascending order: the last that starts at or below the primary.
+        var kind = GroupSpace
+        for k in 0..<ccol_group_start.len
+            if ccol_group_start[k] <= p >> 16 then kind = ccol_group_kind[k]
+
+        return if kind == GroupDigit then Digit elif kind == 0 then Other else Symbol
+
+    Symbol
+
+private nfd_of(cps: Buf[u32]) -> Buf[u32] = nfd_code_points(cps.view())
+
+/** The starter of a Chinese tailoring's label contractions: U+FDD0 A, U+FDD0 U+2801. */
+private const LabelBase: u32 = 0xFDD0
+
+/** The starter of the root's script boundaries: U+FDD1 and a script's sample character. */
+private const ScriptBase: u32 = 0xFDD1
+
+private string_of(cps: []const u32) -> string
+    var sb = str_builder()
+    for cp in cps do sb.push_char(char_from_u32(cp).unwrap())
+    sb.finish()
+
+/** `s` with U+034F between its characters, which keeps contractions from forming. */
+private separated(s: string) -> string
+    val out = buf[u32]()
+    for cp in code_points(s)
+        if out.len() > 0 then out.push(0x034F)
+        out.push(cp)
+    string_of(out.view())
+
+/** Whether `one` is the better label of two that sort alike: the one with the shorter NFKD form,
+ * then the one lower in code point order, first of its NFKD form.
+ */
+private is_better_label(one: string, other: string) -> bool
+    val a = nfkd(one)
+    val b = nfkd(other)
+    val a_len = code_points(a).len()
+    val b_len = code_points(b).len()
+
+    if a_len != b_len then a_len < b_len elif a != b then a < b else one < other
+
+/** Whether more than one element of `s` has a primary that is not ignored. */
+private has_multiple_primaries(s: string, w: Weigher) -> bool
+    var n = 0
+    for ce in raw_elements(nfd_of(code_points(s)), w)
+        val p = wide_primary(ce)
+        // The second element of an implicit weight has a primary and nothing else.
+        if p != 0 && wide_secondary(ce) != 0 && !(w.opts.alternate != NonIgnorable && p <= w.variable_top) then n += 1
+    n > 1
+
+/** What a label from a Chinese tailoring reads as: `12劃` for U+FDD0 U+280C, else the text itself. */
+private shown_label(label: string) -> string
+    val cps = code_points(label)
+    if cps[0] != LabelBase then return label
+    if cps[1] > 0x2800 && cps[1] <= 0x28FF then return (cps[1] - 0x2800).to_string() + "\u{5283}"
+    string_of(cps.view()[1..])
+
+/** A candidate label with its primary sort key. */
+private struct Candidate
+    text: string
+    key: Buf[u8]
+
+/** Where `key` stands in `xs`, which is sorted: the first entry not below it. */
+private lower_bound(xs: Buf[Candidate], key: Buf[u8]) -> usize
+    var lo = 0usize
+    var hi = xs.len()
+    while lo < hi
+        val mid = (lo + hi) / 2
+        if compare_keys(xs[mid].key.view(), key.view()) < 0 then lo = mid + 1 else hi = mid
+    lo
+
+/** The root's script boundaries under a weigher, sorted; the last is that of unassigned code points. */
+private script_boundaries(w: Weigher) -> Buf[Candidate]
+    val out = buf[Candidate]()
+    for k in 0..<ccol_group_char.len
+        if ccol_group_kind[k] != 0 then continue
+        val cps = [ScriptBase, ccol_group_char[k]]
+        val key = weigher_key(cps[..], w)
+        out.insert(lower_bound(out, key), Candidate(string_of(cps[..]), key))
+    out
+
+/** The labels a Chinese tailoring holds, with A to Z when they are pinyin letters; empty for
+ * another collation.
+ */
+private tailored_labels(c: Collation) -> Buf[string]
+    val out = buf[string]()
+    var latin = false
+    for cps in c.contractions_of(LabelBase)
+        out.push(string_of(cps.view()))
+        if cps.len() == 2 && is_capital(cps[1]) then latin = true
+    if latin
+        for cp in 0x41u32..0x5A
+            val one = [cp]
+            out.push(string_of(one[..]))
+    out
+
+private is_capital(cp: u32) -> bool = cp >= 0x41 && cp <= 0x5A
+
+/** CLDR's index characters for a parsed tag, inherited along its chain of parents. */
+private locale_labels(p: ParsedTag) -> Buf[string]
+    val out = buf[string]()
+    var id = lookup_id(p, lidx_likely_key[..], lidx_likely_script[..])
+    loop
+        for i in 0..<lidx_locale.len
+            if lidx_locale[i] == id
+                for s in split(lidx_labels[i], " ") do out.push(s)
+                return out
+        if id == "root" then break
+        id = index_parent(id)
+    out
+
+/** The parent of a locale id in CLDR's main data: its parent locale; root for a language with a
+ * script that is not its likely one, which `lookup_id` has dropped; else its truncation.
+ */
+private index_parent(id: string) -> string
+    for i in 0..<lidx_parent_key.len
+        if lidx_parent_key[i] == id then return lidx_parent_value[i]
+    val parts = split(id, "_")
+    if parts.len == 2 && parts[1].len == 4 && parts[1][0] > u8('9') then return "root"
+    id.last_index_of("_") match
+        Some(k) -> id[0..<k]
+        None -> "root"
+
+/** The candidates that become labels, sorted: those within the scripts, a digraph only when it
+ * sorts as more than its letters, and the best of those with one primary key.
+ */
+private chosen_labels(candidates: Buf[string], scripts: Buf[Candidate], w: Weigher) -> Buf[Candidate]
+    val out = buf[Candidate]()
+    val first_script = scripts[0].key
+    val overflow = scripts[scripts.len() - 1].key
+
+    for c in candidates
+        var text = c
+        var check_distinct = code_points(c).len() > 1
+        // CLDR marks a digraph to be kept whatever its order with a final asterisk.
+        if check_distinct && c.ends_with("*") && !c.ends_with("**")
+            text = c[0..<c.len - 1]
+            check_distinct = false
+
+        val key = weigher_key(code_points(text).view(), w)
+        if compare_keys(key.view(), first_script.view()) < 0 || compare_keys(key.view(), overflow.view()) >= 0 then continue
+        if check_distinct && compare_keys(key.view(), weigher_key(code_points(separated(text)).view(), w).view()) == 0 then continue
+
+        val at = lower_bound(out, key)
+        if at == out.len() || compare_keys(out[at].key.view(), key.view()) != 0
+            out.insert(at, Candidate(text, key))
+        elif text != out[at].text && is_better_label(text, out[at].text)
+            out[at] = Candidate(text, key)
+
+    out
+
+/** An index for a BCP 47 locale tag, over `collator(tag)`'s collation: its labels are CLDR's index
+ * characters for the locale, or the pinyin letters, stroke counts, bopomofo or radicals of the
+ * Chinese collation the tag chooses. The tag is resolved, and refused, as `collator` does. A locale
+ * CLDR has no index characters for gets those of its nearest parent, at the end root's A to Z.
+ *
+ * Building one costs what `collator` does and a little more; an index of many entries builds it once.
+ */
+alphabetic_index(tag: string) -> Result[AlphabeticIndex, LocaleError]
+    val p = parse_tag(tag)?
+    val coll = collator(tag)?
+    var at_primary = coll
+    at_primary.options.strength = 1
+    val w = at_primary.weigher()
+    at_primary.options.numeric = false
+
+    val scripts = script_boundaries(w)
+    val own = tailored_labels(coll)
+    val chosen = chosen_labels(if own.is_empty() then locale_labels(p) else own, scripts, w)
+
+    val headings = buf[string]()
+    val buckets = buf[IndexBucket]()
+    // The headings A to Z, which a pinyin label's texts stand under.
+    val capitals = buf[int]()
+    for k in 0..<26 do capitals.push(-1)
+    var script = 0usize
+
+    for c in chosen
+        // A label past the end of its predecessor's script opens after a stretch with no heading.
+        var skipped = 0
+        while compare_keys(c.key.view(), scripts[script].key.view()) >= 0
+            script += 1
+            skipped += 1
+        if skipped > 1 && !buckets.is_empty()
+            buckets.push(IndexBucket("", scripts[script - skipped].key, -1, false))
+
+        val cps = code_points(c.text)
+        val from_tailoring = cps[0] == LabelBase
+        val multiple = !from_tailoring && has_multiple_primaries(c.text, w)
+        var heading = int(headings.len())
+
+        if from_tailoring && cps.len() == 2 && is_capital(cps[1])
+            var letter = -1
+            for k in 0..usize(cps[1] - 0x41)
+                if capitals[k] >= 0 then letter = capitals[k]
+            if letter >= 0 then heading = letter
+
+        if heading == int(headings.len()) then headings.push(shown_label(c.text))
+        if cps.len() == 1 && is_capital(cps[0]) then capitals[usize(cps[0] - 0x41)] = heading
+        buckets.push(IndexBucket(c.text, c.key, heading, multiple))
+
+        // A digraph with several primaries holds only the texts that start with it: what follows
+        // them stands under the letter before it, as Sci does under S after Sch.
+        if multiple
+            var j = buckets.len() - 1
+            while j > 0
+                j -= 1
+                val before = buckets[j]
+                if before.label < 0 then break
+                if !before.multiple
+                    val limit = code_points(c.text)
+                    limit.push(0xFFFF)
+                    buckets.push(IndexBucket("", weigher_key(limit.view(), w), before.label, true))
+                    break
+
+    if !buckets.is_empty() then buckets.push(IndexBucket("", scripts[script].key, -1, false))
+
+    Ok(AlphabeticIndex(coll, headings, buckets, w, at_primary.weigher()))
+
+/** The headings of an index in a locale, in order: `alphabetic_index(tag)`'s `labels`. */
+index_labels(tag: string) -> Result[Buf[string], LocaleError] = Ok(alphabetic_index(tag)?.headings)
+
+/** Where one text stands in a locale's index. It builds the index for the call; for more than one
+ * text, build it with `alphabetic_index` and ask that.
+ */
+index_group(tag: string, s: string) -> Result[IndexGroup, LocaleError] = Ok(alphabetic_index(tag)?.group(s))

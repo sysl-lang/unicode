@@ -25,6 +25,8 @@ enum LocaleReason
     BadKeywordValue
     /** The locale's rules were refused by the tailoring engine. */
     BadRules
+    /** An option given to `collator_with` out of its range: a strength that is not 1 to 5. */
+    BadOption
 
 /** A refused locale tag: why, and the byte offset in the tag of the subtag at fault. */
 struct LocaleError
@@ -37,7 +39,7 @@ private struct Subtag
     offset: usize
 
 /** A parsed tag: the locale's subtags in canonical case, and the `-u-` keywords. */
-private struct ParsedTag
+private[collation] struct ParsedTag
     language: string
     script: string
     region: string
@@ -72,9 +74,9 @@ private alias_of(key: string) -> Option[string]
         if lcol_alias_key[i].eq_fold(key) then return Some(lcol_alias_value[i])
     None
 
-private likely_script(key: string) -> string
-    for i in 0..<lcol_likely_key.len
-        if lcol_likely_key[i] == key then return lcol_likely_script[i]
+private likely_script(key: string, keys: []const string, scripts: []const string) -> string
+    for i in 0..<keys.len
+        if keys[i] == key then return scripts[i]
     ""
 
 /** Splits a tag at `-` and `_`, lower-cased; an empty subtag is malformed. */
@@ -89,7 +91,7 @@ private subtags(tag: string) -> Result[Buf[Subtag], LocaleError]
     Ok(out)
 
 /** Parses a BCP 47 tag (RFC 5646, with RFC 6067's `-u-` extension). */
-private parse_tag(tag: string) -> Result[ParsedTag, LocaleError]
+private[collation] parse_tag(tag: string) -> Result[ParsedTag, LocaleError]
     var p = ParsedTag("und", "", "", buf[string](), buf[string](), buf[string](), buf[usize]())
     val parts = subtags(tag)?
     val lower = join(parts_text(parts).view(), "-")
@@ -190,8 +192,13 @@ private private_use(parts: Buf[Subtag], at: usize) -> Result[unit, LocaleError]
         if t.len > 8 || !all_of(t, true, true) then return locale_err(Malformed, parts[k].offset)
     Ok(())
 
-/** The locale id the lookup starts from: aliases applied, the likely script added or dropped. */
-private lookup_id(p: ParsedTag) -> string
+/** The locale id a collation's lookup starts from. */
+private collation_id(p: ParsedTag) -> string = lookup_id(p, lcol_likely_key[..], lcol_likely_script[..])
+
+/** The locale id a lookup starts from: aliases applied, the likely script added or dropped by a
+ * table of likely scripts that covers the languages of the data looked up.
+ */
+private[collation] lookup_id(p: ParsedTag, likely_keys: []const string, likely_scripts: []const string) -> string
     var lang = p.language
     var script = p.script
     var region = p.region
@@ -207,8 +214,8 @@ private lookup_id(p: ParsedTag) -> string
 
     if lang == "und" || lang == "root" then return "root"
 
-    val own = likely_script(lang)
-    if script.len == 0 && region.len > 0 then script = likely_script(lang + "_" + region)
+    val own = likely_script(lang, likely_keys, likely_scripts)
+    if script.len == 0 && region.len > 0 then script = likely_script(lang + "_" + region, likely_keys, likely_scripts)
     if script == own then script = ""
 
     var id = lang
@@ -269,7 +276,7 @@ private[collation] import_resolver(lang: string, kind: string) -> Option[string]
     val p = parse_tag(lang) match
         Ok(p) -> p
         Err(_) -> return None
-    val c = find_type(chain_of(lookup_id(p)), cldr_type(to_lower(kind)))
+    val c = find_type(chain_of(collation_id(p)), cldr_type(to_lower(kind)))
     if c < 0 then None else Some(lcol_coll_rules[usize(c)])
 
 /** The rules `collator` compiles for a tag: the chosen type's index, after the fallbacks. */
@@ -295,7 +302,7 @@ collator(tag: string) -> Result[Collation, LocaleError]
     for k in 0..<p.keys.len()
         if p.keys[k] == "co" then co = p.values[k]
 
-    val chain = chain_of(lookup_id(p))
+    val chain = chain_of(collation_id(p))
     val c = choose(chain, co)
     var coll = tailor_with_imports(lcol_coll_rules[c], Cldr, (lang, kind) -> import_resolver(lang, kind)) match
         Ok(x) -> x
@@ -303,6 +310,50 @@ collator(tag: string) -> Result[Collation, LocaleError]
 
     for k in 0..<p.keys.len()
         apply_keyword(&coll, p.keys[k], p.values[k], p.offsets[k])?
+    Ok(coll)
+
+/** The options a caller sets over a locale's own: the fields of `CollationOptions` but the root,
+ * which a locale's tailoring is always built on. `None` leaves an option as the locale has it.
+ * `locale_options()` is all `None`; change the fields wanted.
+ */
+struct LocaleOptions
+    strength: Option[u8]
+    alternate: Option[Alternate]
+    backwards_secondary: Option[bool]
+    case_level: Option[bool]
+    case_first: Option[CaseFirst]
+    numeric: Option[bool]
+    max_variable: Option[MaxVariable]
+    /** `no_reordering()` takes the locale's script order away; a `reordering(["default"])` restores
+     * it over a `-u-kr-` in the tag.
+     */
+    reorder: Option[Reordering]
+
+/** No option set: every one stays as the locale and the tag have it. */
+locale_options() -> LocaleOptions = LocaleOptions(None, None, None, None, None, None, None, None)
+
+/** `collator(tag)` with options set by the caller. An option is taken from the first of these that
+ * sets it: `options`, a `-u-` keyword of the tag, the locale's tailoring (Danish `[caseFirst upper]`,
+ * Canadian French `[backwards 2]`), and the root's default. So changing one option keeps the
+ * locale's others, and the tailored letters never change. It needs no keyword in the tag, so it
+ * serves the irregular tags that can't take one, such as `no-bok`. A strength that is not 1 to 5 is
+ * `BadOption`; its offset is the tag's length.
+ */
+collator_with(tag: string, options: LocaleOptions) -> Result[Collation, LocaleError]
+    var coll = collator(tag)?
+
+    options.strength match
+        Some(x) ->
+            if x < 1 || x > Identical then return locale_err(BadOption, tag.len)
+            coll.options.strength = x
+        None -> ()
+    coll.options.alternate = options.alternate.unwrap_or(coll.options.alternate)
+    coll.options.backwards_secondary = options.backwards_secondary.unwrap_or(coll.options.backwards_secondary)
+    coll.options.case_level = options.case_level.unwrap_or(coll.options.case_level)
+    coll.options.case_first = options.case_first.unwrap_or(coll.options.case_first)
+    coll.options.numeric = options.numeric.unwrap_or(coll.options.numeric)
+    coll.options.max_variable = options.max_variable.unwrap_or(coll.options.max_variable)
+    coll.options.reorder = options.reorder.unwrap_or(coll.options.reorder)
     Ok(coll)
 
 /** The locale and collation type `collator(tag)` uses, as `lang[_Script][_REGION]/type`: the
@@ -313,7 +364,7 @@ collator_source(tag: string) -> Result[string, LocaleError]
     var co = ""
     for k in 0..<p.keys.len()
         if p.keys[k] == "co" then co = p.values[k]
-    val c = choose(chain_of(lookup_id(p)), co)
+    val c = choose(chain_of(collation_id(p)), co)
     Ok(lcol_locale[usize(lcol_coll_locale[c])] + "/" + lcol_coll_type[c])
 
 /** A boolean keyword value: `true`, `false`, or none (UTS #35: a key with no value means true). */

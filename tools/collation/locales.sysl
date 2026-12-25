@@ -28,7 +28,7 @@ struct LocaleData
     alias_value: Buf[string]
 
 /** `text` with its XML comments removed; CDATA sections are kept as they are. */
-private strip_xml_comments(text: string) -> string
+strip_xml_comments(text: string) -> string
     var sb = str_builder()
     var i = 0usize
 
@@ -49,7 +49,7 @@ private strip_xml_comments(text: string) -> string
     sb.finish()
 
 /** The value of attribute `name` in the tag text `tag`, or "". */
-private attribute(tag: string, name: string) -> string
+attribute(tag: string, name: string) -> string
     for quote in ["\"", "'"]
         tag.index_of(" " + name + "=" + quote) match
             Some(k) ->
@@ -74,12 +74,12 @@ private tidy_rules(raw: string) -> string
         sb.push(t)
     sb.finish()
 
-private fail(msg: string) -> usize
+fail(msg: string) -> usize
     eprints(s"collation: $msg\n")
     exit(1)
     0
 
-private hex_digit(c: u32) -> int =
+hex_digit(c: u32) -> int =
     if c >= 0x30 && c <= 0x39 then int(c - 0x30)
     elif c >= 0x41 && c <= 0x46 then int(c - 0x41 + 10)
     elif c >= 0x61 && c <= 0x66 then int(c - 0x61 + 10)
@@ -177,7 +177,7 @@ private read_locale_file(d: LocaleData, whole: string)
         d.colls.push(LocaleColl(index, attribute(tag, "type"), rules))
 
 /** Every `<tag …>` element's text in `text`. */
-private tags_of(text: string, tag: string) -> Buf[string]
+tags_of(text: string, tag: string) -> Buf[string]
     val out = buf[string]()
     var at = 0usize
     loop
@@ -189,18 +189,18 @@ private tags_of(text: string, tag: string) -> Buf[string]
         at = end
     out
 
-private language_of(id: string) -> string = id.index_of("_") match
+language_of(id: string) -> string = id.index_of("_") match
     Some(k) -> id[0..<k]
     None -> id
 
-private is_script(s: string) -> bool = s.len == 4 && s[0] >= u8('A') && s[0] <= u8('Z')
+is_script(s: string) -> bool = s.len == 4 && s[0] >= u8('A') && s[0] <= u8('Z')
 
 /** The script subtag of a `lang_Script_REGION` id, or "". */
-private script_of(id: string) -> string
+script_of(id: string) -> string
     val parts = id.split("_")
     if parts.len > 1 && is_script(parts[1]) then parts[1] else ""
 
-private push_unique(xs: Buf[string], x: string)
+push_unique(xs: Buf[string], x: string)
     for y in xs
         if y == x then return
     xs.push(x)
@@ -289,7 +289,7 @@ private quoted(s: string) -> string
     sb.push("\"")
     sb.finish()
 
-private emit_string_list(sb: *StrBuilder, name: string, xs: Buf[string], doc: string)
+emit_string_list(sb: *StrBuilder, name: string, xs: Buf[string], doc: string)
     sb.push(s"/** $doc */\n")
     sb.push(s"private[collation] val $name = [")
     for k in 0..<xs.len()

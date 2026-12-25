@@ -1,0 +1,240 @@
+// `collation index <cldr common dir> <out.sysl> <cldr version>`: writes the index characters of a CLDR
+// release, read from the `<exemplarCharacters type="index">` of `<cldr common dir>/main/*.xml`, with the
+// parent locales and likely scripts their lookup needs from `supplemental/`.
+//
+// A locale whose chain of parents has no index characters but which has main exemplar characters gets
+// labels made from those as ICU's `AlphabeticIndex::addIndexExemplars` makes them: upper-cased, a to z
+// added when the set has any of them, Hangul and Ethiopic syllables reduced to the first of each row.
+
+import sysl.buf.{Buf, buf}
+import sysl.container.{Map, map}
+import sysl.fs.{entries, read_text, write_text}
+import sysl.text.{char_from_u32, join, replace_all, str_builder, to_upper}
+
+/** One locale's own exemplar sets, as items of one or more characters; None when it has none. */
+struct Exemplars
+    id: string
+    index: Option[Buf[string]]
+    main: Option[Buf[string]]
+
+private const EthiopicIndex = "ሀለሐመሠረሰሸቀቈቐቘበቨተቸኀኈነኘአከኰኸዀወዐዘዠየደዸጀገጐጘጠጨጰጸፀፈፐፘ"
+
+private const HangulIndex = "가나다라마바사아자차카타파하"
+
+private one_char(cp: u32) -> string
+    var sb = str_builder()
+    sb.push_char(char_from_u32(cp).unwrap())
+    sb.finish()
+
+private first_char(s: string) -> u32
+    for ch in s.chars do return u32(ch)
+    0
+
+/** Text with XML's five predefined entities replaced. */
+private unescape_xml(s: string) -> string
+    var out = s
+    for (name, text) in [("&quot;", "\""), ("&apos;", "'"), ("&lt;", "<"), ("&gt;", ">"), ("&amp;", "&")]
+        out = replace_all(out, name, text)
+    out
+
+/** The items of an exemplar set `[a b-d {ch} \- \u200D]`. */
+private parse_set(id: string, raw: string) -> Buf[string]
+    val cps = buf[u32]()
+    for ch in unescape_xml(raw).chars do cps.push(u32(ch))
+    val n = cps.len()
+    if n < 2 || cps[0] != 0x5B || cps[n - 1] != 0x5D then fail(s"$id: not a set: $raw")
+
+    val out = buf[string]()
+    var braces = false
+    var item = str_builder()
+    var range_from = 0u32
+    var last = 0u32
+    var i = 1usize
+
+    while i < n - 1
+        var c = cps[i]
+        var literal = false
+        i += 1
+
+        if c == 0x5C
+            literal = true
+            c = cps[i]
+            i += 1
+            if c == 0x75 || c == 0x55
+                val digits = if c == 0x75 then 4usize else 8usize
+                c = 0
+                for k in 0..<digits do c = c * 16 + u32(hex_digit(cps[i + k]))
+                i += digits
+
+        if !literal && c == 0x20 then continue
+        if !literal && (c == 0x5B || c == 0x5D || c == 0x26 || c == 0x5E) then fail(s"$id: set syntax not read: $raw")
+
+        if !literal && c == 0x7B
+            braces = true
+            item = str_builder()
+        elif !literal && c == 0x7D
+            braces = false
+            push_unique(out, item.finish())
+            last = 0
+        elif braces
+            item.push_char(char_from_u32(c).unwrap())
+        elif !literal && c == 0x2D
+            if last == 0 then fail(s"$id: a range with no start: $raw")
+            range_from = last
+        elif range_from != 0
+            for k in range_from + 1..c do push_unique(out, one_char(k))
+            range_from = 0
+            last = 0
+        else
+            push_unique(out, one_char(c))
+            last = c
+
+    out
+
+/** The approved or contributed exemplar set of a type (`index`, or "" for the main one) in a file. */
+private own_set(id: string, text: string, kind: string) -> Option[Buf[string]]
+    var at = 0usize
+    loop
+        val k = text.index_of_from("<exemplarCharacters", at)?
+        val tag_end = text.index_of_from(">", k)?
+        val tag = text[k..<tag_end]
+        at = tag_end
+        val draft = attribute(tag, "draft")
+        if attribute(tag, "type") != kind || attribute(tag, "alt").len > 0 then continue
+        if draft == "unconfirmed" || draft == "provisional" then continue
+        val body = text[tag_end + 1..<text.index_of_from("<", tag_end)?].trim()
+        // Three up arrows say that the locale inherits its parent's.
+        if body == "↑↑↑" then return None
+        return Some(parse_set(id, body))
+
+/** ICU's index characters for a locale that has only main exemplar characters. */
+private from_main(items: Buf[string]) -> Buf[string]
+    var latin = items.is_empty()
+    var hangul = false
+    val kept = buf[string]()
+
+    for s in items
+        val c = first_char(s)
+        val single = one_char(c) == s
+        if single && c >= 0x61 && c <= 0x7A then latin = true
+        if single && c >= 0xAC00 && c <= 0xD7A3
+            hangul = true
+        elif !(single && c >= 0x1200 && c <= 0x137F) || EthiopicIndex.contains(s)
+            kept.push(s)
+
+    if latin
+        for c in 0x61u32..0x7A do kept.push(one_char(c))
+    if hangul
+        for ch in HangulIndex.chars do kept.push(one_char(u32(ch)))
+
+    val out = buf[string]()
+    for s in kept do push_unique(out, to_upper(s))
+    out
+
+run_index(dir: string, out: string, version: string)
+    val names = entries(dir + "/main").unwrap()
+    val files = buf[string]()
+    for n in names
+        if n.ends_with(".xml") then files.push(n)
+    files.sort_stable()
+
+    // The main list of parent locales. Its `nonlikelyScript` rule is the lookup's: a locale of a
+    // language and a script that is not the language's likely one has root for its parent.
+    val supplemental = strip_xml_comments(read_text(dir + "/supplemental/supplementalData.xml").unwrap())
+    val list_at = supplemental.index_of("<parentLocales>").unwrap()
+    val parent_list = supplemental[list_at..<supplemental.index_of_from("</parentLocales>", list_at).unwrap()]
+    val parent_key = buf[string]()
+    val parent_value = buf[string]()
+    val parents = map[string, string]()
+    for tag in tags_of(parent_list, "parentLocale")
+        if attribute(tag, "localeRules").len > 0 then continue
+        for child in attribute(tag, "locales").fields()
+            parent_key.push(child)
+            parent_value.push(attribute(tag, "parent"))
+            parents.put(child, attribute(tag, "parent"))
+
+    val all = buf[Exemplars]()
+    val with_index = map[string, bool]()
+    for n in files
+        val id = n[0..<n.len - 4]
+        val text = strip_xml_comments(read_text(dir + "/main/" + n).unwrap())
+        val e = Exemplars(id, own_set(id, text, "index"), own_set(id, text, ""))
+        if e.index.is_some() then with_index.put(id, true)
+        all.push(e)
+
+    val ids = buf[string]()
+    val labels = buf[string]()
+    for e in all
+        val items = e.index match
+            Some(x) -> x
+            None ->
+                var up = e.id
+                var inherited = false
+                while up != "root" && !inherited
+                    up = parent_of(parents, up)
+                    inherited = with_index.has(up)
+                if inherited then continue
+                e.main match
+                    Some(m) -> from_main(m)
+                    None -> continue
+        for s in items
+            if s.contains(" ") then fail(s"${e.id}: a label holds a space")
+        ids.push(e.id)
+        labels.push(join(items.view(), " "))
+
+    // Likely scripts: of every language in the table, and the regions that change one.
+    val likely = strip_xml_comments(read_text(dir + "/supplemental/likelySubtags.xml").unwrap())
+    val wanted = map[string, bool]()
+    for id in ids do wanted.put(language_of(id), true)
+    for id in parent_key do wanted.put(language_of(id), true)
+    val split = map[string, bool]()
+    for id in ids
+        if script_of(id).len > 0 then split.put(language_of(id), true)
+    for id in parent_key
+        if script_of(id).len > 0 then split.put(language_of(id), true)
+
+    val likely_key = buf[string]()
+    val likely_script = buf[string]()
+    val lang_script = map[string, string]()
+    val tags = tags_of(likely, "likelySubtag")
+    for tag in tags
+        val from = attribute(tag, "from")
+        if from.index_of("_").is_some() || !wanted.has(from) then continue
+        val script = script_of(attribute(tag, "to"))
+        lang_script.put(from, script)
+        likely_key.push(from)
+        likely_script.push(script)
+    for tag in tags
+        val from = attribute(tag, "from")
+        val parts = from.split("_")
+        if parts.len != 2 || is_script(parts[1]) || !split.has(parts[0]) then continue
+        val script = script_of(attribute(tag, "to"))
+        if lang_script.get(parts[0]) != Some(script)
+            likely_key.push(from)
+            likely_script.push(script)
+
+    var sb = str_builder()
+    sb.push("// GENERATED by `sysl run tools/collation -- index <cldr common dir> sh/sysl/unicode/collation/indexchars/indexchars.sysl`\n")
+    sb.push(s"// from CLDR $version's `common/main/*.xml` and `common/supplemental/`; never edit by hand.\n")
+    sb.push("// Copyright © 1991-2026 Unicode, Inc.; used under the Unicode License v3 (LICENSE-UNICODE).\n\n")
+    sb.push("module sh.sysl.unicode.collation.indexchars\n\n")
+    sb.push(s"/** The CLDR release the index characters come from. */\nval cldr_index_version = \"$version\"\n\n")
+    emit_string_list(&sb, "lidx_locale", ids, "Each CLDR locale with index characters of its own; `root` among them.")
+    emit_string_list(&sb, "lidx_labels", labels, "Each locale's index characters, separated by spaces; a `*` ends a digraph that is kept though it sorts as its letters do.")
+    emit_string_list(&sb, "lidx_likely_key", likely_key, "The `lang` and `lang_REGION` keys of the likely-script table.")
+    emit_string_list(&sb, "lidx_likely_script", likely_script, "The likely script of each key.")
+    emit_string_list(&sb, "lidx_parent_key", parent_key, "Locales whose parent is not their truncation.")
+    emit_string_list(&sb, "lidx_parent_value", parent_value, "The parent of each.")
+    val text = sb.finish()
+    write_text(out, text).unwrap()
+    println(s"collation: CLDR $version, index characters of ${ids.len()} locales, ${text.len} bytes written to $out")
+
+/** The parent of a locale id in CLDR's main data. */
+private parent_of(parents: Map[string, string], id: string) -> string
+    parents.get(id) match
+        Some(p) -> return p
+        None -> ()
+    if script_of(id).len > 0 && id.len == language_of(id).len + 5 then return "root"
+    id.last_index_of("_") match
+        Some(k) -> id[0..<k]
+        None -> "root"

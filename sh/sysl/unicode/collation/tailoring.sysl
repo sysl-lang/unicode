@@ -122,7 +122,8 @@ struct Collation
     private quaternary: bool
     /** The reordering the rules or the locale chose, which `default` in `options.reorder` restores. */
     private own_reorder: Reordering
-    private weigher(self) -> Weigher
+
+    private[collation] weigher(self) -> Weigher
         var o = self.options
         if o.reorder.is_default() then o.reorder = self.own_reorder
         weigher_over(o, root_tables(o.root), self.tail, self.tail.entries.len() > 0, self.wide, self.quaternary)
@@ -134,6 +135,13 @@ struct Collation
         var n = 0usize
         for e in self.tail.entries do n += 8 + 4 * (e.cps.len() + e.prefix.len()) + 8 * e.ces.len()
         n
+
+    /** The sequences longer than one code point that the rules tailored and that start with `cp`. */
+    private[collation] contractions_of(self, cp: u32) -> Buf[Buf[u32]]
+        val out = buf[Buf[u32]]()
+        for e in self.tail.entries
+            if e.cps.len() > 1 && e.cps[0] == cp && e.ces.len() > 0 then out.push(e.cps)
+        out
 
     /** Whether the rules tailored anything; with nothing tailored, keys are the root's keys. */
     is_tailored(self) -> bool = self.wide
