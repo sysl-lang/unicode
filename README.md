@@ -15,6 +15,9 @@ Unicode algorithms and data for sysl, written in pure sysl. There is no C.
   `collator("de-u-co-phonebk")`, BCP 47 tags with locale fallback and every `-u-` collation keyword —
   passing every line of ICU's `collationtest.txt`, its locale and `[import]` blocks among them. Both
   roots' tables and their lookups are public too.
+- **Index headings (UTS #35 Part 5)** — the letters a language's index is divided under and the one a
+  text stands under, for every CLDR 49 locale, by the algorithm of ICU's `AlphabeticIndex`: Åland
+  stands under A in English and under Å in Swedish.
 - **Character properties** — Script and Script_Extensions (UAX #24), Bidi_Class (UAX #9), Line_Break
   (UAX #14), Indic_Syllabic_Category and Indic_Positional_Category, and 47 binary properties, White_Space
   and Modifier_Combining_Mark among them. Each is checked against its file for every code point from
@@ -27,7 +30,7 @@ Unicode, Inc.*
 
 ```
 dependencies {
-  unicode { git = "github.com/sysl-lang/unicode", version = "0.2.0" }
+  unicode { git = "github.com/sysl-lang/unicode", version = "0.3.0" }
 }
 ```
 
@@ -40,9 +43,10 @@ dependencies {
 | CLDR root collation (ICU's `FractionalUCA.txt`) | CLDR 49, UCA 18.0.0 |
 | CLDR root in UCA form (`allkeys_CLDR.txt`, read only by the conformance tests) | CLDR 49, UCA 18.0.0 |
 | Per-locale tailorings (`common/collation/*.xml`, parent locales, likely subtags, aliases) | CLDR 49 |
+| Index characters (`common/main/*.xml`, `exemplarCharacters type="index"`) | CLDR 49 |
 
 `unicode_version` (in `normalization` and in each of the property modules), `ducet_version`, `cldr_root_version` and `cldr_collation_version` (in
-`sh.sysl.unicode.collation.locales`) answer the versions the tables were generated from.
+`sh.sysl.unicode.collation.locales`) and `cldr_index_version` (in `sh.sysl.unicode.collation.indexchars`) answer the versions the tables were generated from.
 
 ## Use
 
@@ -76,6 +80,33 @@ collator("sv").unwrap().compare("\u{E4}", "z")    // 1: ä is a letter after z
 collator("zh-TW").unwrap()                        // Chinese by stroke count, from zh_Hant's default
 collator("en-u-kn-ks-level1").unwrap().compare("a10", "A9")   // 1: numeric, case ignored
 ```
+
+The index of a book: sort the entries by the index's own collation, and print a heading where the
+group changes.
+
+```sysl
+import sysl.slices.sort_by
+import sh.sysl.unicode.collation.{IndexGroup, alphabetic_index}
+
+main()
+    val index = alphabetic_index("sv").unwrap()     // build once: it compiles the locale's collation
+    var entries = ["\u{D6}l", "Zebra", "1984", "\u{C5}land", "Adam", "\u{C4}pple"]
+    sort_by(entries[..], (a, b) -> index.collation.compare(a, b) < 0)
+
+    var last = ""
+    for e in entries
+        val heading = index.group(e) match
+            Letter(label) -> label
+            Digit -> "0-9"
+            Symbol -> "Symbols"
+            Other -> "Other"
+        if heading != last then println(heading)
+        last = heading
+        println("   ", e)
+```
+
+It prints 1984 under `0-9`, Adam under A, Zebra under Z, and Åland, Äpple and Öl under Å, Ä and Ö, in
+that order.
 
 ```sysl
 import sh.sysl.unicode.scripts.{Script, has_script, script, script_extensions}
@@ -255,9 +286,57 @@ Per-locale collation (UTS #35 Part 5, CLDR's tailorings), in the same module:
 | | |
 |---|---|
 | `collator(tag) -> Result[Collation, LocaleError]` | the collation of a BCP 47 locale tag, with its `-u-` collation keywords applied |
+| `collator_with(tag, options) -> Result[Collation, LocaleError]` | the same with options set by the caller |
+| `LocaleOptions`, `locale_options()` | an `Option` for each field of `CollationOptions` but the root; `locale_options()` sets none, so a caller changes the ones wanted |
 | `collator_source(tag) -> Result[string, LocaleError]` | which CLDR collation `collator(tag)` uses, as `locale/type` (`de/phonebook`, `zh/stroke`, `root/standard`) |
-| `LocaleError{reason, offset}` | `reason` is `LocaleReason.{Malformed, BadKeywordValue, BadRules}`; `offset` is the byte offset of the subtag at fault (`BadRules` cannot happen with the shipped data: every tailoring builds, which a test checks) |
-| `cldr_collation_version` (`sh.sysl.unicode.collation.locales`) | `"49"` |
+| `LocaleError{reason, offset}` | `reason` is `LocaleReason.{Malformed, BadKeywordValue, BadRules, BadOption}`; `offset` is the byte offset of the subtag at fault (`BadRules` cannot happen with the shipped data: every tailoring builds, which a test checks). `BadOption` is a strength given to `collator_with` that is not 1 to 5, at the tag's length |
+| `alphabetic_index(tag) -> Result[AlphabeticIndex, LocaleError]` | the index of a locale: its headings and what stands under each |
+| `AlphabeticIndex` | `labels()`, the headings in order; `group(s) -> IndexGroup`, where a text stands; the field `collation`, the order to sort the entries in |
+| `index_labels(tag)`, `index_group(tag, s)` | the same for one call; each builds the index, so more than one text wants `alphabetic_index` |
+| `cldr_collation_version` (`sh.sysl.unicode.collation.locales`), `cldr_index_version` (`sh.sysl.unicode.collation.indexchars`) | `"49"` |
+
+**Who wins.** An option comes from the first of these that sets it: the caller's `LocaleOptions`, a
+`-u-` keyword of the tag, the locale's own tailoring (Danish `[caseFirst upper]`, Canadian French
+`[backwards 2]`, Russian `[reorder Cyrl]`), the root's default. One option set leaves the locale's
+others, and never changes its tailored letters. `reorder` set to `no_reordering()` takes the locale's
+script order away; `reordering(["default"])` restores it over a `-u-kr-` in the tag. `collator_with`
+also serves a tag that can't take a keyword, such as the irregular `no-bok`.
+
+```sysl
+var o = locale_options()
+o.numeric = Some(true)
+collator_with("da", o)        // Danish, upper case first and å last as ever, with 9 before 10
+```
+
+**Index headings.** The labels are CLDR's index characters for the locale, sorted by its collation;
+a locale CLDR has none for takes its nearest parent's, at the end root's A to Z. `group` answers:
+
+| `IndexGroup` | |
+|---|---|
+| `Letter(label)` | under that heading, one of `labels()` |
+| `Digit` | under no heading: the first character with a primary weight is a digit, of any script |
+| `Symbol` | under no heading: it is a space, a punctuation mark, a symbol or a currency sign, or no character has a primary weight, as in the empty text |
+| `Other` | under no heading: it is a letter the index has no heading for, one of another script (Анна in an English index, Anna in a Russian or Japanese one) or one that sorts before the first label |
+
+The primary weights decide, so case and, where the locale doesn't make a letter of it, an accent
+make no difference, and a decomposed text stands with its composed form. What the locale sorts as a
+letter has a heading of its own: Czech `CH`, Hungarian `CS`, and Aarhus is under Å in Danish. A
+letter that is no index character stands under the heading before it, as Russian Ъ does under Щ. What
+the collation ignores is passed over: under `-u-ka-shifted`, `(abc)` stands under A.
+
+Chinese is headed by what its collation sorts by: `zh` by pinyin letter, `zh-Hant` and `-u-co-stroke`
+by the number of strokes (`12劃`), `-u-co-zhuyin` by bopomofo, and `-u-co-unihan`, for `ja` and `ko` too,
+by the 214 radicals. This package builds on CLDR's full Han tailorings, where ICU ships the shorter
+ones (`alt="short"`): so it has 53 stroke headings, up to `84劃`, where ICU has 37, and some rare
+characters stand under their pinyin letter or bopomofo here and at the end of the index in ICU.
+
+It is ICU's algorithm, and its answers were compared with ICU 79.1's (CLDR 49) for 938 locale tags by
+7,864 texts. Besides those Han characters it differs in two places. Khmer ឪ sorts as ឩ and វ; it stands
+under its own heading here and under ឩ in ICU. And `hi-Latn` collates as root, by CLDR's parent
+locales, where ICU appears to use Hindi's collation: a text that starts with a bare Devanagari sign is
+grouped differently. Left out of ICU's class are the limit of 99 labels, which would drop
+most radicals; the underflow, inflow and overflow labels, for which `Digit`, `Symbol` and `Other` say more;
+adding a second locale's labels; and the list of records.
 
 **The tag** is BCP 47 (RFC 5646 with RFC 6067's `-u-`), case-insensitive, with `_` accepted as a
 separator. It is canonicalized as CLDR does: an extlang replaces its language (`zh-yue` → `yue`),
@@ -270,7 +349,8 @@ singleton with no subtags, more than three extlangs.
 
 **The lookup**, as ICU's resource fallback finds a collation: a missing script is added when the
 language's likely script for the region differs from its own (`zh-TW` → `zh_Hant_TW`, `sr-ME` →
-`sr_Latn_ME`) and a script that is the language's own is dropped (`de-Latn-AT` → `de_AT`). The chain
+`sr_Latn_ME`) and a script that is the language's own is dropped (`de-Latn-AT` → `de_AT`), unless the
+region has another (`yue-Hant-CN` stays `yue_Hant_CN`, stroke order). The chain
 then truncates from the end — `zh_Hant_TW`, `zh_Hant`, `zh`, root — except where CLDR's parent
 locales name another parent: the collation component's (`yue` → `zh_Hant`, `yue_Hans` → `zh_Hans`)
 and the main list's explicit ones (`nb` and `nn` → `no`, `es_AR` → `es_419`). The main list's
@@ -284,6 +364,13 @@ well-formed type falls back the same way rather than failing, as ICU's does. Typ
 along the chain: `de-AT-u-co-search` is German's search collation. `[import lang-u-co-type]` in
 the rules is resolved the same way (with no `co`, `standard`), so `tailor_with_imports` callers can
 reach the CLDR data through `collator`'s resolver.
+
+**Han order.** `zh-u-co-unihan`, `ja-u-co-unihan` and `ko-u-co-unihan` sort Han by radical, then by
+the strokes added to it, in the order of FractionalUCA's `[radical …]` lines; CLDR's `unihan` types
+only mark the radicals and assume that order of the root. Everywhere else a Han character the locale
+does not tailor sorts by its implicit weight, the core block first and by code point, as UTS #10 has it. UTS
+#35 allows a root either order. ICU's data has the radical-stroke one in its root, so ICU sorts
+untailored Han in that order in every locale.
 
 **The keywords**, applied over the tailoring's own settings, values case-insensitive:
 
@@ -406,7 +493,9 @@ weights above. The mapping keeps every order the file has and leaves room for ta
   `82 02 02` becomes `0xFB3F`; Han characters keep the UTS #10 implicit weights (bases `FB40`,
   `FB80`, `FB84`) and unassigned code points `FBC0`, exactly as ICU's `E0`..`E4` one-byte primaries
   (the implicit-range boundaries) become `0xFBBB`..`0xFBBF` just below `FBC0`. The trailing
-  primaries `EF xx` become `0xFF00 | xx`, so U+FFFD is `0xFFFD` and U+FFFF `0xFFFF`.
+  primaries `EF xx` become `0xFF00 | xx`, so U+FFFD is `0xFFFD` and U+FFFF `0xFFFF`. Under a `unihan`
+  collation a Han character's place *r* in radical-stroke order takes the pair `0xFB40 + (r >> 15)`,
+  `0x8000 | (r & 0x7FFF)` instead.
 - **Secondaries and tertiaries.** Each level's distinct weights are ranked from the file's common
   byte `05`: the common secondary becomes `0x20` and the common tertiary `0x03`, each other weight
   its rank's distance from there. The one tertiary below common (`03`, small kana) becomes `0x02`, so
@@ -483,6 +572,14 @@ the parent locales (without the `nonlikelyScript` rule), the likely scripts of t
 tailorings (and the regions that change them for a language with a script-variant tailoring), and
 the language aliases with one replacement.
 
+The index characters come from the same release, `common/main/*.xml` with it, and the radical-stroke
+order from the vendored `FractionalUCA.txt`:
+
+```
+sysl run tools/collation -- index <cldr common dir> sh/sysl/unicode/collation/indexchars/indexchars.sysl <n>
+sysl run tools/collation -- radicals tests/data/cldr/FractionalUCA.txt sh/sysl/unicode/collation/radicals/radicals.sysl
+```
+
 Then replace the vendored test data (`tests/data/normalization/NormalizationTest.txt` from `ucd/`,
 `tests/data/collation/CollationTest_*.txt` from `uca/`, `tests/data/cldr/CollationTest_CLDR_*.txt`
 from CLDR's `common/uca/`, `tests/data/icu/collationtest.txt` from ICU), update the version
@@ -490,7 +587,7 @@ assertions and the entry counts in the tests, and run `sysl test .`.
 
 ## Tests
 
-`sysl test .` runs 272 tests. For normalization: every line of the vendored
+`sysl test .` runs 314 tests. For normalization: every line of the vendored
 `NormalizationTest.txt` (18.0.0) with all of its invariants and every unlisted code point, random text
 checked against a reference canonical ordering, the quick check against full normalization, Hangul,
 composition exclusions, the surrogate and table boundaries, and each malformed-UTF-8 case. For the
@@ -520,7 +617,21 @@ i and j). The lookup: types and their fallbacks, likely scripts, parent locales,
 grandfathered tags, case and `_`, unknown and private-use tags, extensions, every malformed form
 with its offset; each `-u-` keyword with its valid and invalid values, a key with no value, a
 repeated key, unknown keys; `default` in `kr` and on a built `Collation`; ICU's case level and
-case-first ranks; the root's free gap and Han tailored there moving with `[reorder Hani]`.
+case-first ranks; the root's free gap and Han tailored there moving with `[reorder Hani]`. `collator_with`:
+each option alone, one option with the locale's others kept, the caller over the keyword over the
+tailoring, an irregular tag, a strength out of range.
+
+For `unihan`: all 101,997 Han characters of the `[radical …]` lines in the file's order in each of the three
+collations, characters that borrow a Han primary (Kangxi radicals, compatibility ideographs), and
+Han under a caller's script order. The order of 111,175 code points under each `unihan` tag was
+also compared with ICU 79.1's and is the same.
+
+For index headings: all 359 locales with index characters of their own, their 11,223 labels strictly
+ascending and each standing under itself (a stroke count, `12劃`, is a caption and not a text to look
+up); by hand en, sv, da, de, es, hu, cs, ru, el, ja, ko, zh by pinyin, stroke, zhuyin and radical, ar,
+he, km and mt; an unknown language, malformed tags, inherited labels, empty and unweighted text,
+digits of several scripts and under `-u-kn`, punctuation, symbols and `-u-ka-shifted`, other scripts,
+decomposed text.
 Script reordering by hand: each special code and script, combinations, `others`
 first, in the middle and as `Zzzz`, the groups scripts share, single scripts in a shared lead byte,
 what never moves, every error with its index, reordering under `Shifted` and `max_variable`, the
@@ -568,7 +679,8 @@ The suite also passes under AddressSanitizer
 ## Licence
 
 The code is ISC — see [LICENSE](LICENSE). The Unicode data (the generated tables — the CLDR 49
-collation tailorings and locale data of `sh.sysl.unicode.collation.locales` among them — and the
+collation tailorings and locale data of `sh.sysl.unicode.collation.locales` and the index characters of
+`sh.sysl.unicode.collation.indexchars` among them — and the
 files in `tests/data/`, the CLDR 49 files among them) is Copyright © 1991-2026 Unicode, Inc., used under the
 Unicode License v3 — see
 [LICENSE-UNICODE](LICENSE-UNICODE); each `tests/data/` directory carries a copy.
