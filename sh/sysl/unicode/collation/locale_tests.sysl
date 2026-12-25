@@ -164,6 +164,12 @@ script_and_region_choose_the_script_variant()
     assert_eq(source("zh-u-co-zhuyin"), "zh/zhuyin")
     assert_eq(source("yue"), "zh/stroke")
     assert_eq(source("yue-Hans"), "zh/pinyin")
+    // The script the tag names is kept when the region's likely script is another.
+    assert_eq(source("yue-CN"), "zh/pinyin")
+    assert_eq(source("yue-Hant-CN"), "zh/stroke")
+    assert_eq(source("zh-Hant-CN"), "zh/stroke")
+    assert_eq(source("zh-Hans-TW"), "zh/pinyin")
+    assert(ascending("yue-Hant-CN", ["\u{4E00}", "\u{4E01}", "\u{4E2D}", "\u{570B}"]))
     assert_eq(source("sr"), "sr/standard")
     assert_eq(source("sr-Latn"), "sr_Latn/standard")
     assert_eq(source("sr-ME"), "sr_Latn/standard")
@@ -428,6 +434,136 @@ case_first_ranks_are_icus()
 the_first_occurrence_of_a_key_wins()
     assert(!coll("en-u-kn-false-kn-true").options.numeric)
     assert_eq(source("de-u-co-phonebk-co-search"), "de/phonebook")
+
+// ---------------------------------------------------------------- collator_with
+
+/** -1, 0 or 1 as `collator_with(tag, o)` orders `a` and `b`. */
+private with(tag: string, o: LocaleOptions, a: string, b: string) -> int = collator_with(tag, o).unwrap().compare(a, b)
+
+@test
+no_option_leaves_the_locales_collation()
+    for tag in ["en", "da", "fr-CA", "sv", "zh", "no-bok"]
+        val plain = coll(tag)
+        val same = collator_with(tag, locale_options()).unwrap()
+        assert_eq(same.options.strength, plain.options.strength)
+        assert(same.options.case_first == plain.options.case_first)
+        assert_eq(same.options.backwards_secondary, plain.options.backwards_secondary)
+        for s in ["a", "A", "\u{E5}", "z", "\u{4E2D}", "-", "10"] do assert(same.sort_key(s) == plain.sort_key(s))
+
+@test
+each_option_is_set_over_the_locale()
+    var o = locale_options()
+    o.strength = Some(1)
+    assert_eq(with("en", o, "a", "\u{C1}"), 0)
+    o.strength = Some(2)
+    assert_eq(with("en", o, "a", "A"), 0)
+    assert_eq(with("en", o, "a", "\u{E1}"), -1)
+    o.strength = Some(Identical)
+    assert_eq(with("en", o, "a", "\u{0}a") == 0, false)
+
+    o = locale_options()
+    assert_eq(with("en", o, "a-b", "ab"), -1)
+    o.alternate = Some(Shifted)
+    assert_eq(with("en", o, "a-b", "ab"), 0)
+    // `max_variable` widens what `shifted` passes over.
+    assert_eq(with("en", o, "a$b", "ab"), -1)
+    o.max_variable = Some(Currency)
+    assert_eq(with("en", o, "a$b", "ab"), 0)
+
+    o = locale_options()
+    assert_eq(with("en", o, "cot\u{E9}", "c\u{F4}te"), -1)
+    o.backwards_secondary = Some(true)
+    assert_eq(with("en", o, "cot\u{E9}", "c\u{F4}te"), 1)
+
+    o = locale_options()
+    o.strength = Some(1)
+    o.case_level = Some(true)
+    assert_eq(with("en", o, "a", "A"), -1)
+    assert_eq(with("en", o, "a", "\u{E1}"), 0)
+
+    o = locale_options()
+    o.case_first = Some(Upper)
+    assert_eq(with("en", o, "a", "A"), 1)
+
+    o = locale_options()
+    assert_eq(with("en", o, "a10", "a9"), -1)
+    o.numeric = Some(true)
+    assert_eq(with("en", o, "a10", "a9"), 1)
+
+    o = locale_options()
+    assert_eq(with("en", o, "a", "\u{3B1}"), -1)
+    o.reorder = Some(reordering(["Grek", "Latn"]).unwrap())
+    assert_eq(with("en", o, "a", "\u{3B1}"), 1)
+
+@test
+one_option_keeps_the_locales_others()
+    var o = locale_options()
+    o.numeric = Some(true)
+    // Danish: upper case first, and å after z.
+    assert_eq(with("da", o, "A", "a"), -1)
+    assert_eq(with("da", o, "z", "\u{E5}"), -1)
+    assert_eq(with("da", o, "a10", "a9"), 1)
+    // Canadian French: accents compared from the end.
+    assert_eq(with("fr-CA", o, "cot\u{E9}", "c\u{F4}te"), 1)
+    assert_eq(with("fr", o, "cot\u{E9}", "c\u{F4}te"), -1)
+    // Russian: Cyrillic first.
+    assert_eq(with("ru", o, "\u{44F}", "a"), -1)
+
+@test
+the_caller_wins_over_the_keyword_and_the_keyword_over_the_tailoring()
+    val none = locale_options()
+    assert_eq(with("da", none, "A", "a"), -1)
+    assert_eq(with("da-u-kf-lower", none, "A", "a"), 1)
+    var o = locale_options()
+    o.case_first = Some(Upper)
+    assert_eq(with("da-u-kf-lower", o, "A", "a"), -1)
+    o.case_first = Some(Off)
+    assert_eq(with("da", o, "A", "a"), 1)
+
+    o = locale_options()
+    o.numeric = Some(false)
+    assert_eq(with("en-u-kn", o, "a10", "a9"), -1)
+    o = locale_options()
+    o.strength = Some(3)
+    assert_eq(with("en-u-ks-level1", o, "a", "A"), -1)
+    o = locale_options()
+    o.backwards_secondary = Some(false)
+    assert_eq(with("fr-CA", o, "cot\u{E9}", "c\u{F4}te"), -1)
+
+@test
+the_reordering_option_takes_away_and_restores_the_locales()
+    var o = locale_options()
+    assert_eq(with("ru", o, "\u{44F}", "a"), -1)
+    o.reorder = Some(no_reordering())
+    assert_eq(with("ru", o, "\u{44F}", "a"), 1)
+    assert_eq(with("ru-u-kr-latn", locale_options(), "\u{44F}", "a"), 1)
+    o.reorder = Some(reordering(["default"]).unwrap())
+    assert_eq(with("ru-u-kr-latn", o, "\u{44F}", "a"), -1)
+
+@test
+an_irregular_tag_takes_options()
+    // `no-bok` can't carry a `-u-`: it is one tag, whole.
+    assert_eq(source("no-bok"), source("nb"))
+    var o = locale_options()
+    o.numeric = Some(true)
+    assert_eq(with("no-bok", o, "a10", "a9"), 1)
+    assert_eq(with("no-bok", o, "z", "\u{E5}"), -1)
+
+@test
+an_option_out_of_range_is_refused()
+    for bad in [0u8, 6, 255]
+        var o = locale_options()
+        o.strength = Some(bad)
+        val e = collator_with("en-US", o).unwrap_err()
+        assert_eq(e.reason, BadOption)
+        assert_eq(e.offset, 5usize)
+    // The tag is looked at first.
+    var o = locale_options()
+    o.strength = Some(0)
+    assert_eq(collator_with("en--US", o).unwrap_err().reason, refused("en--US").reason)
+    for good in 1u8..5
+        o.strength = Some(good)
+        assert(collator_with("en", o).is_ok())
 
 @test
 unknown_keys_are_ignored()

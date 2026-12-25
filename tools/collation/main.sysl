@@ -6,6 +6,7 @@
 //   collation <allkeys_CLDR.txt> <ucd dir> <out.sysl> cldrkeys <allkeys.txt> CLDR's UCA-form root
 //   collation locales <cldr common dir> <out.sysl> <cldr version>            CLDR's per-locale tailorings (locales.sysl)
 //   collation index <cldr common dir> <out.sysl> <cldr version>              CLDR's index characters (index.sysl)
+//   collation radicals <FractionalUCA.txt> <out.sysl>                        Han in radical-stroke order (radicals.sysl)
 //
 // `<allkeys.txt>` is the DUCET of the pinned version, from https://www.unicode.org/Public/<version>/uca/
 // (vendored as `tests/data/collation/allkeys.txt`). `FractionalUCA.txt` is ICU's root collation of the
@@ -121,6 +122,10 @@ main(args: []string)
         run_index(args[2], args[3], args[4])
         return
 
+    if args.len == 4 && args[1] == "radicals"
+        run_radicals(args[2], args[3])
+        return
+
     val fractional = args.len == 5 && args[4] == "cldr"
 
     if !(args.len == 4 || fractional || (args.len == 6 && args[4] == "cldrkeys"))
@@ -186,7 +191,7 @@ main(args: []string)
     write_text(args[3], out).unwrap()
     println(s"collation: DUCET $version, ${t.key_start.len()} entries, ${out.len} bytes written to ${args[3]}")
 
-private die(msg: string)
+die(msg: string)
     eprints(s"collation: $msg\n")
     exit(1)
 

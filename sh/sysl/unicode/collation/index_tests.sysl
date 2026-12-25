@@ -1,0 +1,284 @@
+module sh.sysl.unicode.collation
+@tests
+
+import sysl.text.split
+import sh.sysl.unicode.collation.cldr.*
+import sh.sysl.unicode.collation.indexchars.*
+
+// Index headings: the labels and groups of a language per script, the kinds of text with no heading,
+// what an index does with contractions and digraphs, and every CLDR locale's labels.
+
+private index(tag: string) -> AlphabeticIndex = alphabetic_index(tag).unwrap()
+
+/** A group as one string: the heading, or `-` and the kind of a text that has none. */
+private named(g: IndexGroup) -> string = g match
+    Letter(l) -> l
+    Digit -> "-digit"
+    Symbol -> "-symbol"
+    Other -> "-other"
+
+/** Whether `tag`'s labels are the space-separated `want`. */
+private labels_are(tag: string, want: string) -> bool
+    val ix = index(tag)
+    val have = ix.labels()
+    val wanted = split(want, " ")
+    var same = have.len == wanted.len
+    if same
+        for i in 0..<have.len
+            if have[i] != wanted[i] then same = false
+    if !same
+        println("labels of", tag, "are:")
+        for l in have do println("   ", l)
+    same
+
+/** Whether each text stands under the group beside it, as `named` writes it. */
+private stands(tag: string, pairs: []const (string, string)) -> bool
+    val ix = index(tag)
+    var all = true
+    for (text, want) in pairs
+        val got = named(ix.group(text))
+        if got != want
+            println("under", tag, text, "stands under", got, "and not", want)
+            all = false
+    all
+
+// ---------------------------------------------------------------- languages
+
+@test
+english_groups_by_base_letter()
+    assert(labels_are("en", "A B C D E F G H I J K L M N O P Q R S T U V W X Y Z"))
+    assert(stands("en", [("Apple", "A"), ("apple", "A"), ("\u{C5}land", "A"), ("\u{E9}clair", "E"), ("Aarhus", "A"),
+        ("\u{D1}and\u{FA}", "N"), ("\u{D8}re", "O"), ("\u{C6}gir", "A"), ("zebra", "Z")]))
+
+@test
+swedish_has_three_letters_after_z()
+    assert(labels_are("sv", "A B C D E F G H I J K L M N O P Q R S T U V W X Y Z \u{C5} \u{C4} \u{D6}"))
+    assert(stands("sv", [("\u{C5}land", "\u{C5}"), ("\u{E4}pple", "\u{C4}"), ("\u{F6}l", "\u{D6}"), ("Adam", "A"),
+        ("Aarhus", "A"), ("\u{E9}tude", "E")]))
+
+@test
+danish_puts_aa_under_a_ring()
+    assert(labels_are("da", "A B C D E F G H I J K L M N O P Q R S T U V W X Y Z \u{C6} \u{D8} \u{C5}"))
+    assert(stands("da", [("Aarhus", "\u{C5}"), ("aabenraa", "\u{C5}"), ("\u{C5}rhus", "\u{C5}"), ("Adam", "A"),
+        ("Abel", "A"), ("\u{D8}re", "\u{D8}"), ("\u{C6}ble", "\u{C6}")]))
+
+@test
+german_umlauts_stand_under_their_vowels()
+    assert(labels_are("de", "A B C D E F G H I J K L M N O P Q R S T U V W X Y Z"))
+    assert(stands("de", [("\u{C4}pfel", "A"), ("\u{D6}l", "O"), ("\u{DC}bung", "U"), ("\u{DF}", "S"), ("Schule", "S")]))
+    assert(stands("de-u-co-phonebk", [("\u{C4}pfel", "A"), ("\u{DC}bung", "U")]))
+
+@test
+spanish_has_n_tilde_and_ch_only_in_the_traditional_order()
+    assert(labels_are("es", "A B C D E F G H I J K L M N \u{D1} O P Q R S T U V W X Y Z"))
+    assert(stands("es", [("\u{D1}and\u{FA}", "\u{D1}"), ("Nada", "N"), ("\u{E1}rbol", "A"), ("chico", "C"), ("llave", "L")]))
+
+@test
+hungarian_digraphs_are_letters()
+    assert(labels_are("hu", "A B C CS D DZ DZS E F G GY H I J K L LY M N NY O \u{D6} P Q R S SZ T TY U \u{DC} V W X Y Z ZS"))
+    assert(stands("hu", [("cukor", "C"), ("csak", "CS"), ("Csaba", "CS"), ("dzsem", "DZS"), ("dz\u{E9}ta", "DZ"),
+        ("sz\u{F3}", "SZ"), ("s\u{F3}", "S"), ("\u{E1}r", "A"), ("\u{151}r", "\u{D6}"), ("zs\u{ED}r", "ZS")]))
+
+@test
+czech_ch_stands_between_h_and_i()
+    assert(labels_are("cs", "A B C \u{10C} D E F G H CH I J K L M N O P Q R \u{158} S \u{160} T U V W X Y Z \u{17D}"))
+    assert(stands("cs", [("chleba", "CH"), ("Chrudim", "CH"), ("cena", "C"), ("\u{10D}aj", "\u{10C}"), ("hrad", "H"),
+        ("\u{159}eka", "\u{158}"), ("d\u{11B}d", "D"), ("\u{10E}\u{E1}bel", "D"), ("\u{17E}ena", "\u{17D}")]))
+
+@test
+russian_groups_cyrillic()
+    assert(labels_are("ru", "А Б В Г Д Е Ж З И Й К Л М Н О П Р С Т У Ф Х Ц Ч Ш Щ Ы Э Ю Я"))
+    // Ё is Е with a diaeresis; Ъ and Ь have no heading of their own, so they stand under the one before.
+    assert(stands("ru", [("Анна", "А"), ("ёлка", "Е"), ("йод", "Й"), ("ъ", "Щ"), ("ь", "Ы"), ("яма", "Я"), ("Anna", "-other")]))
+
+@test
+greek_ignores_the_tonos()
+    assert(labels_are("el", "Α Β Γ Δ Ε Ζ Η Θ Ι Κ Λ Μ Ν Ξ Ο Π Ρ Σ Τ Υ Φ Χ Ψ Ω"))
+    assert(stands("el", [("Άννα", "Α"), ("Ήρα", "Η"), ("ὠδή", "Ω"), ("ς", "Σ"), ("Anna", "-other")]))
+
+@test
+japanese_groups_kana_by_row()
+    assert(labels_are("ja", "あ か さ た な は ま や ら わ"))
+    // Hiragana, katakana, voiced and halfwidth kana share the row of the plain kana.
+    assert(stands("ja", [("あめ", "あ"), ("アメ", "あ"), ("おに", "あ"), ("がっこう", "か"), ("ガス", "か"), ("ｶﾞｽ", "か"),
+        ("ぱん", "は"), ("ん", "わ"), ("Tokyo", "-other"), ("日本", "-other")]))
+
+@test
+korean_groups_syllables_by_first_consonant()
+    assert(labels_are("ko", "ㄱ ㄴ ㄷ ㄹ ㅁ ㅂ ㅅ ㅇ ㅈ ㅊ ㅋ ㅌ ㅍ ㅎ"))
+    // A doubled consonant stands under the plain one; a hanja under its reading.
+    assert(stands("ko", [("가방", "ㄱ"), ("까치", "ㄱ"), ("나무", "ㄴ"), ("힣", "ㅎ"), ("\u{4F73}", "ㄱ"), ("Seoul", "-other")]))
+
+@test
+chinese_pinyin_groups_by_the_readings_first_letter()
+    assert(labels_are("zh", "A B C D E F G H I J K L M N O P Q R S T U V W X Y Z"))
+    assert(stands("zh", [("北京", "B"), ("中国", "Z"), ("啊", "A"), ("上海", "S"), ("Beijing", "B"), ("абв", "-other")]))
+
+@test
+chinese_stroke_groups_by_the_number_of_strokes()
+    val ix = index("zh-Hant")
+    assert_eq(ix.labels().len, 53usize)
+    assert_eq(ix.labels()[0], "1劃")
+    assert_eq(ix.labels()[11], "12劃")
+    assert(stands("zh-Hant", [("一", "1劃"), ("丁", "2劃"), ("中", "4劃"), ("國", "11劃"), ("Taipei", "-other")]))
+    assert(labels_are("zh-u-co-stroke", str_join(ix.labels())))
+
+@test
+chinese_zhuyin_groups_by_bopomofo()
+    val ix = index("zh-u-co-zhuyin")
+    assert_eq(ix.labels()[0], "ㄅ")
+    assert(stands("zh-u-co-zhuyin", [("八", "ㄅ"), ("中", "ㄓ")]))
+
+@test
+unihan_groups_by_radical()
+    for tag in ["zh-u-co-unihan", "ja-u-co-unihan", "ko-u-co-unihan"]
+        val ix = index(tag)
+        // Japanese and Korean have the radicals alone too: the tailoring's labels replace the locale's.
+        assert_eq(ix.labels().len, 214usize)
+        assert_eq(ix.labels()[0], "一")
+        assert_eq(ix.labels()[213], "龠")
+        assert(stands(tag, [("丁", "一"), ("\u{3400}", "一"), ("中", "丨"), ("江", "水"), ("乡", "幺"), ("丬", "爿"), ("龠", "龠")]))
+
+@test
+arabic_and_hebrew_group_their_letters()
+    assert(labels_are("ar", "ا ب ت ث ج ح خ د ذ ر ز س ش ص ض ط ظ ع غ ف ق ك ل م ن ه و ي"))
+    assert(stands("ar", [("أحمد", "ا"), ("إبراهيم", "ا"), ("بيت", "ب"), ("يوم", "ي"), ("Ahmad", "-other")]))
+    assert(labels_are("he", "א ב ג ד ה ו ז ח ט י כ ל מ נ ס ע פ צ ק ר ש ת"))
+    assert(stands("he", [("אבא", "א"), ("ךָ", "כ"), ("תּוֹרָה", "ת")]))
+
+// ---------------------------------------------------------------- tags
+
+@test
+an_unknown_language_has_roots_letters()
+    val latin = "A B C D E F G H I J K L M N O P Q R S T U V W X Y Z"
+    for tag in ["xx", "und", "x-private"] do assert(labels_are(tag, latin))
+    assert(stands("xx", [("\u{C5}land", "A"), ("Анна", "-other")]))
+
+@test
+a_malformed_tag_is_refused_as_collator_refuses_it()
+    for tag in ["", "e", "en--US", "en-u-ks-level9", "123"]
+        val want = collator(tag).unwrap_err()
+        for got in [alphabetic_index(tag).err().unwrap(), index_labels(tag).err().unwrap(), index_group(tag, "a").err().unwrap()]
+            assert_eq(got.reason, want.reason)
+            assert_eq(got.offset, want.offset)
+
+@test
+the_one_call_forms_answer_as_the_index_does()
+    val labels = index_labels("sv").unwrap()
+    val ix = index("sv")
+    assert_eq(labels.len(), ix.labels().len)
+    for i in 0..<labels.len() do assert_eq(labels[i], ix.labels()[i])
+    assert_eq(named(index_group("sv", "\u{C5}land").unwrap()), "\u{C5}")
+    assert_eq(named(index_group("en", "\u{C5}land").unwrap()), "A")
+
+@test
+the_index_holds_the_collation_to_sort_its_entries_by()
+    val sv = index("sv").collation
+    assert_eq(sv.compare("\u{C5}land", "Zorn"), 1)
+    // At its own strength, not the primary one the headings are found with.
+    assert_eq(sv.compare("a", "A"), -1)
+    assert_eq(index("en").collation.compare("\u{C5}land", "Zorn"), -1)
+
+@test
+a_locale_inherits_its_parents_labels()
+    assert(labels_are("sv-FI", str_join(index("sv").labels())))
+    assert(labels_are("de-AT", str_join(index("de").labels())))
+    // Serbian in Latin script has root as its parent, not Cyrillic Serbian.
+    assert(index("sr").labels()[0] == "А")
+    assert(index("sr-Latn").labels()[0] == "A")
+
+private str_join(xs: []const string) -> string
+    var out = ""
+    for i in 0..<xs.len do out = if i == 0 then xs[0] else out + " " + xs[i]
+    out
+
+// ---------------------------------------------------------------- texts with no heading
+
+@test
+empty_and_unweighted_text_is_a_symbol()
+    // U+0000, a zero width joiner and a lone combining mark have no primary weight.
+    assert(stands("en", [("", "-symbol"), ("\u{0}", "-symbol"), ("\u{200D}", "-symbol"), ("\u{301}", "-symbol")]))
+    // What has no primary weight is passed over.
+    assert(stands("en", [("\u{200D}a", "A"), ("\u{0}7", "-digit")]))
+
+@test
+digits_of_every_script_are_digits()
+    for tag in ["en", "ar", "zh", "ja"]
+        assert(stands(tag, [("7 Up", "-digit"), ("1984", "-digit"), ("\u{663}", "-digit"), ("\u{967}", "-digit"), ("\u{FF11}", "-digit")]))
+    // Numeric ordering weighs a run of digits as a number; it is a digit still.
+    assert(stands("en-u-kn", [("1984", "-digit"), ("007", "-digit"), ("0", "-digit"), ("a1", "A")]))
+
+@test
+punctuation_symbols_and_spaces_are_symbols()
+    assert(stands("en", [("!bang", "-symbol"), (" lead", "-symbol"), ("(a)", "-symbol"), ("\u{A9}", "-symbol"), ("$5", "-symbol"),
+        ("\u{20AC}", "-symbol"), ("\u{1F600}", "-symbol"), ("+1", "-symbol")]))
+
+@test
+shifted_punctuation_is_passed_over()
+    // With the alternate `shifted` punctuation has no primary weight, and the letter after it counts.
+    assert(stands("en-u-ka-shifted", [("!bang", "B"), ("(7)", "-digit"), ("...", "-symbol"), ("$5", "-symbol")]))
+    // Up to `kv`: with currency variable, the 5 counts.
+    assert(stands("en-u-ka-shifted-kv-currency", [("$5", "-digit")]))
+
+@test
+letters_of_another_script_are_other()
+    assert(stands("en", [("Анна", "-other"), ("Ω", "-other"), ("שלום", "-other"), ("中", "-other"), ("가", "-other"), ("\u{10FFFF}", "-other")]))
+    // A script that sorts first by the locale's reordering, or before its first label, no less.
+    assert(stands("ru", [("Zebra", "-other"), ("中", "-other")]))
+
+// ---------------------------------------------------------------- composition and digraphs
+
+@test
+decomposed_text_stands_with_its_composed_form()
+    assert(stands("sv", [("A\u{30A}land", "\u{C5}"), ("o\u{308}l", "\u{D6}")]))
+    assert(stands("en", [("A\u{30A}land", "A")]))
+    assert(stands("es", [("N\u{303}andu\u{301}", "\u{D1}")]))
+    assert(stands("cs", [("c\u{30C}aj", "\u{10C}")]))
+    assert(stands("ko", [("\u{1100}\u{1161}", "ㄱ")]))
+
+@test
+a_digraph_that_is_no_letter_holds_only_its_own_texts()
+    // Maltese lists IE and yet sorts it as I and E: after it come I's other words, under I again.
+    val ix = index("mt")
+    var at = 0usize
+    for i in 0..<ix.labels().len
+        if ix.labels()[i] == "IE" then at = i
+    assert_eq(ix.labels()[at - 1], "I")
+    assert(stands("mt", [("idea", "I"), ("ieqaf", "IE"), ("IEQAF", "IE"), ("iffirma", "I"), ("izda", "I"), ("jum", "J")]))
+
+@test
+khmer_independent_vowels_have_headings()
+    // ឪ sorts as ឩ and វ, so its texts lie within ឩ's; what comes after both is ឧ's again.
+    assert(stands("km", [("ឧ", "ឧ"), ("ឩ", "ឩ"), ("ឩzz", "ឩ"), ("ឩក", "ឩ"), ("ឪ", "ឪ"), ("ឪក", "ឪ"), ("ឩវ", "ឪ"), ("ឩស", "ឩ"),
+        ("ឯ", "ឯ"), ("កា", "ក")]))
+
+// ---------------------------------------------------------------- every locale
+
+@test
+every_locales_labels_ascend_and_stand_under_themselves()
+    var labels = 0
+    var wrong = 0
+    for id in lidx_locale
+        val ix = index(id)
+        var c = ix.collation
+        c.options.strength = 1
+        val w = c.weigher()
+        // A stroke count is shown as `12劃`, which is not the text its heading sorts as.
+        val counted = ix.labels()[0] == "1劃"
+
+        if ix.labels().len == 0 then wrong += 1
+        for i in 0..<ix.labels().len
+            labels += 1
+            val l = ix.labels()[i]
+            if counted then continue
+            if i > 0 && weigher_compare(code_points(ix.labels()[i - 1]).view(), code_points(l).view(), w) >= 0
+                println(id, ix.labels()[i - 1], "is not before", l)
+                wrong += 1
+            if named(ix.group(l)) != l
+                println(id, l, "stands under", named(ix.group(l)))
+                wrong += 1
+    println("index labels:", lidx_locale.len, "locales,", labels, "labels")
+    assert_eq(wrong, 0)
+    assert_eq(lidx_locale.len, 359usize)
+    assert(labels > 9000)
+    assert_eq(cldr_index_version, "49")

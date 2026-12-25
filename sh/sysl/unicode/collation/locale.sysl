@@ -306,7 +306,9 @@ collator(tag: string) -> Result[Collation, LocaleError]
 
     val chain = chain_of(collation_id(p))
     val c = choose(chain, co)
-    var coll = tailor_with_imports(lcol_coll_rules[c], Cldr, (lang, kind) -> import_resolver(lang, kind)) match
+    // CLDR's `unihan` types only mark the radicals: they take the order of Han from the root.
+    val radical_han = lcol_coll_type[c] == "unihan"
+    var coll = tailor_over(lcol_coll_rules[c], Cldr, radical_han, (lang, kind) -> import_resolver(lang, kind)) match
         Ok(x) -> x
         Err(_) -> return locale_err(BadRules, 0)
 

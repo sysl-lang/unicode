@@ -122,11 +122,14 @@ struct Collation
     private quaternary: bool
     /** The reordering the rules or the locale chose, which `default` in `options.reorder` restores. */
     private own_reorder: Reordering
+    /** Whether the root under the tailoring has Han in radical-stroke order. */
+    private radical_han: bool
 
     private[collation] weigher(self) -> Weigher
         var o = self.options
         if o.reorder.is_default() then o.reorder = self.own_reorder
-        weigher_over(o, root_tables(o.root), self.tail, self.tail.entries.len() > 0, self.wide, self.quaternary)
+        val tables = if self.radical_han then radical_tables(o.root) else root_tables(o.root)
+        weigher_over(o, tables, self.tail, self.tail.entries.len() > 0, self.wide, self.quaternary)
 
     /** The tailored mappings' size as a compiled table would store it: per entry its code points
      * (4 bytes each), elements (8 bytes each) and an 8-byte header.
@@ -170,9 +173,15 @@ private no_import(lang: string, kind: string) -> Option[string] = None
  * `resolver(lang, type)`: the rules of that locale's collation type (`"standard"` when the tag
  * names none), or None when there are none.
  */
-tailor_with_imports(rules: string, root: Root, resolver: &Fn(string, string) -> Option[string]) -> Result[Collation, TailoringError]
+tailor_with_imports(rules: string, root: Root, resolver: &Fn(string, string) -> Option[string]) -> Result[Collation, TailoringError] =
+    tailor_over(rules, root, false, resolver)
+
+/** `tailor_with_imports`, over the root with Han in radical-stroke order when `radical_han`. */
+private[collation] tailor_over(rules: string, root: Root, radical_han: bool,
+        resolver: &Fn(string, string) -> Option[string]) -> Result[Collation, TailoringError]
     val opts = if root == Ducet then collation_options() else cldr_options()
-    var b = Builder(root_tables(root), opts, empty_tail(), map(), buf[u128](), buf[u8](), buf[u8](), buf[u32](), buf[u32](),
+    val tables = if radical_han then radical_tables(root) else root_tables(root)
+    var b = Builder(tables, radical_han, opts, empty_tail(), map(), buf[u128](), buf[u8](), buf[u8](), buf[u32](), buf[u32](),
         buf[u32](), buf[u8](), buf[u128](), map(), buf[u32](), buf[u128](), false, buf[u32](), buf[usize](), 0, 0,
         resolver)
     b.load(rules)
@@ -285,6 +294,7 @@ private[collation] one_cp(c: u32) -> Buf[u32]
 /** The rule parser and the node lists it builds. */
 private struct Builder
     tables: RootTables
+    radical_han: bool
     opts: CollationOptions
     tail: TailTable
     chains: Map[u64, u32]
@@ -1337,7 +1347,7 @@ private struct Builder
             for ce in x.ces do ces.push(if is_temp(ce) then self.node_ce[usize(temp_index(ce))] | (ce & CaseMask) else ce)
             self.tail.entries[e] = TailEntry(x.prefix, x.cps, ces, x.next)
 
-        Ok(Collation(self.opts, self.tail, tailored, self.quaternary, self.opts.reorder))
+        Ok(Collation(self.opts, self.tail, tailored, self.quaternary, self.opts.reorder, self.radical_han))
 
 /** The wide secondary and tertiary CE boundaries: the middle of the sub-weight range above the
  * highest secondary any element with a primary has, and above the highest tertiary any element

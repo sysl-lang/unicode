@@ -3,6 +3,7 @@ module sh.sysl.unicode.collation
 import sysl.buf.{Buf, buf}
 import sh.sysl.unicode.collation.data.*
 import sh.sysl.unicode.collation.cldr.*
+import sh.sysl.unicode.collation.radicals.*
 
 // The Unicode Collation Algorithm's root tables, read through the generated arrays of
 // `sh.sysl.unicode.collation.data` (the DUCET of UTS #10) and `sh.sysl.unicode.collation.cldr`
@@ -73,6 +74,11 @@ struct RootTables
     private[collation] script_alias: []const string
     private[collation] script_code: []const string
     private[collation] script_group: []const u32
+    /** Runs of Han characters and their places in radical-stroke order; empty for a root that keeps
+     * Han by implicit weight, as both roots of `root_tables` do.
+     */
+    private[collation] han_lo: []const u32
+    private[collation] han_rank: []const u32
 
     /** Whether a packed element of this root is variable: its primary lies in the root's variable
      * range.
@@ -118,7 +124,7 @@ struct RootTables
 
         for k in 0..<usize(packed & 63) do out.push(self.ces[at + k])
 
-        out
+        self.in_han_order(out)
 
     /** Whether the root has an entry for the code point alone. */
     has_entry(self, cp: u32) -> bool
@@ -146,7 +152,7 @@ struct RootTables
 
         for k in 0..<usize((v >> 24) & 63) do out.push(self.ces[at + k])
 
-        out
+        self.in_han_order(out)
 
     /** Whether some contraction starts with the code point. */
     is_contraction_starter(self, cp: u32) -> bool
@@ -225,6 +231,15 @@ struct RootTables
 
     /** The implicit primaries (P, Q) of UTS #10 §10.1 for a code point with no entry. */
     implicit_weights(self, cp: u32) -> (u32, u32)
+        if self.han_lo.len > 0
+            self.han_rank_of(cp) match
+                Some(r) -> return (HanCoreBase + (r >> 15), (r & 0x7FFF) | 0x8000)
+                None -> ()
+
+        self.code_point_weights(cp)
+
+    /** The implicit primaries by code point, whatever this root's Han order. */
+    private code_point_weights(self, cp: u32) -> (u32, u32)
         for k in 0..<self.implicit_lo.len
             if cp >= self.implicit_lo[k] && cp <= self.implicit_hi[k]
                 return (self.implicit_prim[k], (cp - self.implicit_origin[k]) | 0x8000)
@@ -237,6 +252,40 @@ struct RootTables
         val out = buf[u32]()
         out.push(element(p, 0x20, self.common_tertiary, false))
         out.push(element(q, 0, 0, false))
+        out
+
+    /** The place of a Han character in radical-stroke order, for tables that sort Han so; None for
+     * any other code point.
+     */
+    private han_rank_of(self, cp: u32) -> Option[u32]
+        if !is_han_primary(self.code_point_weights(cp).0) || cp < self.han_lo[0] then return None
+
+        var lo = 0usize
+        var hi = self.han_lo.len
+
+        while hi - lo > 1
+            val mid = (lo + hi) / 2
+            if self.han_lo[mid] <= cp then lo = mid else hi = mid
+
+        Some(self.han_rank[lo] + (cp - self.han_lo[lo]))
+
+    /** The elements `out` of an entry, in this root's Han order: an entry that borrows a Han
+     * character's primary, as U+2F00 does U+4E00's, holds its implicit pair by code point.
+     */
+    private in_han_order(self, out: Buf[u32]) -> Buf[u32]
+        if self.han_lo.len == 0 then return out
+
+        for k in 1..<out.len()
+            val p = primary(out[k - 1])
+            val q = primary(out[k])
+            if !is_han_primary(p) || secondary(out[k - 1]) == 0 || secondary(out[k]) != 0 then continue
+            val base = if p >= HanExtensionBase then HanExtensionBase else HanCoreBase
+            self.han_rank_of(((p - base) << 15) | (q & 0x7FFF)) match
+                Some(r) ->
+                    out[k - 1] = element(HanCoreBase + (r >> 15), secondary(out[k - 1]), tertiary(out[k - 1]), is_upper(out[k - 1]))
+                    out[k] = element((r & 0x7FFF) | 0x8000, 0, 0, false)
+                None -> ()
+
         out
 
     /** The value of a decimal digit (General Category Nd), or -1 for any other code point. */
@@ -265,14 +314,14 @@ private val ducet_tables = RootTables(ucol_version, UcolTrieLimit, UcolVariableL
     ucol_ctr_ces[..], ucol_ctr_kids[..], ucol_implicit_lo[..], ucol_implicit_hi[..], ucol_implicit_prim[..],
     ucol_implicit_origin[..], ucol_digit_lo[..], ucol_digit_hi[..], ucol_digit_value[..], no_u32[0..<0],
     no_u32[0..<0], no_u32[0..<0], no_u8[0..<0], no_u32[0..<0], no_u32[0..<0], no_names[0..<0], no_u32[0..<0],
-    no_u8[0..<0], no_names[0..<0], no_names[0..<0], no_u32[0..<0])
+    no_u8[0..<0], no_names[0..<0], no_names[0..<0], no_u32[0..<0], no_u32[0..<0], no_u32[0..<0])
 
 private val cldr_tables = RootTables(ccol_version, CcolTrieLimit, CcolVariableLow, CcolVariableHigh,
     CcolMaxExpansion, CcolMaxContraction, CcolCommonTertiary, ccol_stage1[..], ccol_stage2[..], ccol_ces[..], ccol_ctr_cp[..],
     ccol_ctr_ces[..], ccol_ctr_kids[..], ccol_implicit_lo[..], ccol_implicit_hi[..], ccol_implicit_prim[..],
     ccol_implicit_origin[..], ccol_digit_lo[..], ccol_digit_hi[..], ccol_digit_value[..], ccol_positions[..],
     ccol_group_start[..], ccol_group_char[..], ccol_group_kind[..], ccol_lead_low[..], ccol_lead_high[..], ccol_reorder_names[..], ccol_reorder_index[..], ccol_reorder_leads[..],
-    ccol_script_alias[..], ccol_script_code[..], ccol_script_group[..])
+    ccol_script_alias[..], ccol_script_code[..], ccol_script_group[..], no_u32[0..<0], no_u32[0..<0])
 
 /** Tables over generated arrays without the CLDR root's positions and reorder groups: the DUCET's
  * shape, as the conformance tests build for CLDR's UCA-form root.
@@ -285,10 +334,28 @@ private[collation] plain_tables(version: string, trie_limit: u32, variable_low: 
     RootTables(version, trie_limit, variable_low, variable_high, max_expansion, max_contraction, 0x02, stage1, stage2,
         ces, ctr_cp, ctr_ces, ctr_kids, implicit_lo, implicit_hi, implicit_prim, implicit_origin, digit_lo,
         digit_hi, digit_first, no_u32[0..<0], no_u32[0..<0], no_u32[0..<0], no_u8[0..<0], no_u32[0..<0],
-        no_u32[0..<0], no_names[0..<0], no_u32[0..<0], no_u8[0..<0], no_names[0..<0], no_names[0..<0], no_u32[0..<0])
+        no_u32[0..<0], no_names[0..<0], no_u32[0..<0], no_u8[0..<0], no_names[0..<0], no_names[0..<0], no_u32[0..<0],
+        no_u32[0..<0], no_u32[0..<0])
 
 /** The tables of a root collation. */
 root_tables(root: Root) -> RootTables = if root == Ducet then ducet_tables else cldr_tables
+
+/** A root's tables with Han in radical-stroke order, as CLDR's `unihan` collations assume their root
+ * (UTS #35 Part 5, "Root Collation Data File Formats").
+ */
+private[collation] radical_tables(root: Root) -> RootTables
+    var t = root_tables(root)
+    t.han_lo = rcol_lo[..]
+    t.han_rank = rcol_rank[..]
+    t
+
+/** The bases of Han's implicit primaries (UTS #10 §10.1): the core ideographs, and the extensions.
+ * A character's place in radical-stroke order takes the core base; it stays below the extensions'.
+ */
+private const HanCoreBase: u32 = 0xFB40
+private const HanExtensionBase: u32 = 0xFB80
+
+private is_han_primary(p: u32) -> bool = p >= HanCoreBase && p < UcolUnassignedBase
 
 /** The DUCET version the tables are generated from. */
 val ducet_version = ucol_version

@@ -36,8 +36,6 @@ private struct IndexBucket
     key: Buf[u8]
     /** The heading of the texts in it, an index into the labels; -1 for none. */
     label: int
-    /** Whether the label's own weights are more than one primary, as a digraph's are. */
-    multiple: bool
 
 /** An index for one locale, built once by `alphabetic_index` and then asked for each text. */
 struct AlphabeticIndex
@@ -236,6 +234,11 @@ private chosen_labels(candidates: Buf[string], scripts: Buf[Candidate], w: Weigh
 
     out
 
+/** Moves to `buckets` those of `ends` that open below `key`, the innermost first. */
+private close_digraphs(ends: Buf[IndexBucket], buckets: Buf[IndexBucket], key: Buf[u8])
+    while !ends.is_empty() && compare_keys(ends[ends.len() - 1].key.view(), key.view()) < 0
+        buckets.push(ends.pop().unwrap())
+
 /** An index for a BCP 47 locale tag, over `collator(tag)`'s collation: its labels are CLDR's index
  * characters for the locale, or the pinyin letters, stroke counts, bopomofo or radicals of the
  * Chinese collation the tag chooses. The tag is resolved, and refused, as `collator` does. A locale
@@ -258,7 +261,7 @@ alphabetic_index(tag: string) -> Result[AlphabeticIndex, LocaleError]
     val headings = buf[string]()
     // The first bucket holds all that sorts before the first label.
     val buckets = buf[IndexBucket]()
-    buckets.push(IndexBucket(buf[u8](), -1, false))
+    buckets.push(IndexBucket(buf[u8](), -1))
     // Each label's heading. A pinyin label opens a bucket of its own, but its texts stand under the
     // Latin letter, or under the letter before where the index has no such one.
     val capitals = buf[int]()
@@ -277,35 +280,38 @@ alphabetic_index(tag: string) -> Result[AlphabeticIndex, LocaleError]
             if capitals[usize(k)] >= 0 then heading_of[i] = capitals[usize(k)]
 
     var script = 0usize
+    // A digraph with several primaries holds only the texts that start with it: what follows them
+    // stands under the letter before it, as Sci does under S after Sch. `ends` holds the buckets that
+    // open there, the innermost digraph's last, as one may start another: Khmer ឪ is ឩវ, after ឩ.
+    val ends = buf[IndexBucket]()
+    // The heading of the last label that is no digraph.
+    var letter = -1
 
     for i in 0..<chosen.len()
         val c = chosen[i]
+        close_digraphs(ends, buckets, c.key)
         // A label past the end of its predecessor's script opens after a stretch with no heading.
         var skipped = 0
         while compare_keys(c.key.view(), scripts[script].key.view()) >= 0
             script += 1
             skipped += 1
         if skipped > 1 && i > 0
-            buckets.push(IndexBucket(scripts[script - skipped].key, -1, false))
+            buckets.push(IndexBucket(scripts[script - skipped].key, -1))
+            letter = -1
 
-        val multiple = code_points(c.text)[0] != LabelBase && has_multiple_primaries(c.text, w)
-        buckets.push(IndexBucket(c.key, heading_of[i], multiple))
+        val outer = if ends.is_empty() then letter else buckets[buckets.len() - 1].label
+        buckets.push(IndexBucket(c.key, heading_of[i]))
 
-        // A digraph with several primaries holds only the texts that start with it: what follows
-        // them stands under the letter before it, as Sci does under S after Sch.
-        if multiple
-            var j = buckets.len() - 1
-            while j > 0
-                j -= 1
-                val before = buckets[j]
-                if before.label < 0 then break
-                if !before.multiple
-                    val limit = code_points(c.text)
-                    limit.push(0xFFFF)
-                    buckets.push(IndexBucket(weigher_key(limit.view(), w), before.label, true))
-                    break
+        if code_points(c.text)[0] == LabelBase || !has_multiple_primaries(c.text, w)
+            letter = heading_of[i]
+        elif outer >= 0
+            val limit = code_points(c.text)
+            limit.push(0xFFFF)
+            ends.push(IndexBucket(weigher_key(limit.view(), w), outer))
 
-    if !chosen.is_empty() then buckets.push(IndexBucket(scripts[script].key, -1, false))
+    if !chosen.is_empty()
+        close_digraphs(ends, buckets, scripts[script].key)
+        buckets.push(IndexBucket(scripts[script].key, -1))
 
     Ok(AlphabeticIndex(coll, headings, buckets, w, at_primary.weigher()))
 
