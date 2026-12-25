@@ -113,8 +113,9 @@ korean_groups_syllables_by_first_consonant()
 chinese_pinyin_groups_by_the_readings_first_letter()
     assert(labels_are("zh", "A B C D E F G H I J K L M N O P Q R S T U V W X Y Z"))
     assert(stands("zh", [("北京", "B"), ("中国", "Z"), ("啊", "A"), ("上海", "S"), ("Beijing", "B"), ("абв", "-other")]))
-    // Bopomofo sorts after Han and before Latin, between two stretches with headings.
-    assert(stands("zh", [("\u{3105}", "-other"), ("\u{3128}", "-other"), ("a", "A")]))
+    // With Bopomofo put between Han and Latin, it lies between two stretches with headings.
+    assert_eq(index("zh-u-kr-hani-bopo-latn").collation.compare("\u{3105}", "a"), -1)
+    assert(stands("zh-u-kr-hani-bopo-latn", [("中国", "Z"), ("\u{3105}", "-other"), ("\u{3128}", "-other"), ("a", "A")]))
 
 @test
 chinese_stroke_groups_by_the_number_of_strokes()
