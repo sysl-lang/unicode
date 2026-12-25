@@ -1,0 +1,31 @@
+module sh.sysl.unicode.names
+
+// How the property modules read a value's name, which is UAX #44's loose matching (UAX44-LM3): case,
+// spaces, hyphens and underscores don't count. The rule's initial `is` is not dropped, because no
+// value needs it and Line_Break has a class named `IS`.
+
+private is_skipped(b: u8) -> bool = b == u8('_') || b == u8('-') || b == u8(' ')
+
+private lower(b: u8) -> u8 = if b >= u8('A') && b <= u8('Z') then b + 32 else b
+
+/** Whether `a` and `b` are one name. */
+private[unicode] same_name(a: string, b: string) -> bool
+    var i = 0usize
+    var j = 0usize
+
+    loop
+        while i < a.len && is_skipped(a[i]) do i += 1
+        while j < b.len && is_skipped(b[j]) do j += 1
+
+        if i == a.len || j == b.len then return i == a.len && j == b.len
+        if lower(a[i]) != lower(b[j]) then return false
+
+        i += 1
+        j += 1
+
+/** The place in `names`, a table of short and long names, of the entry `s` names either way. */
+private[unicode] find_name(names: []const (string, string), s: string) -> Option[usize]
+    for i in 0..<names.len
+        if same_name(names[i].0, s) || same_name(names[i].1, s) then return Some(i)
+
+    None

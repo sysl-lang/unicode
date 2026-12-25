@@ -1,0 +1,123 @@
+module sh.sysl.unicode.properties
+@tests
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sh.sysl.unicode.names.{UcdRow, ucd_rows, ucd_text}
+
+/** The data lines of both files. */
+private both() -> Buf[UcdRow]
+    val all = ucd_rows(ucd_text(embed("../../../../tests/data/ucd/PropList.txt")), false)
+
+    for r in ucd_rows(ucd_text(embed("../../../../tests/data/ucd/DerivedCoreProperties.txt")), false) do all.push(r)
+
+    all
+
+/** A name of the files the module leaves out on purpose. */
+private left_out(name: string) -> bool =
+    name.starts_with("Other_") || name == "XID_Start" || name == "XID_Continue" || name.starts_with("InCB;")
+
+/** Every code point's whole set of properties, from the files, against the table; and the function at
+ * both edges of every line.
+ */
+@test
+properties_of_every_code_point_are_the_files()
+    val want = buf_filled(0x110000, 0u64)
+    val seen = buf_filled(property_names.len, false)
+    val rows = both()
+
+    for r in rows
+        if left_out(r.value) then continue
+
+        val p = Property.from_name(r.value).unwrap()
+
+        assert_eq(p.long_name(), r.value)
+        seen[usize(p)] = true
+
+        for cp in r.lo..r.hi do want[usize(cp)] = want[usize(cp)] | 1u64 << usize(p)
+
+    for i in 0..<seen.len() do assert(seen[i], property_names[i].1)
+
+    for cp in 0u32..0x10FFFF
+        assert(property_sets[usize(property_at(cp))] == want[usize(cp)], f"$cp%X")
+
+    for r in rows
+        if left_out(r.value) then continue
+
+        val p = Property.from_name(r.value).unwrap()
+
+        for cp in [r.lo - (if r.lo > 0 then 1 else 0), r.lo, r.hi, r.hi + (if r.hi < 0x10FFFF then 1 else 0)]
+            if cp >= 0xD800 && cp <= 0xDFFF then continue
+
+            assert_eq(has_property(char(cp), p), (want[usize(cp)] >> usize(p) & 1) == 1, r.value)
+
+/** `PropertyAliases.txt` gives each property the same names. */
+@test
+property_names_are_the_databases()
+    var count = 0usize
+
+    for line in ucd_text(embed("../../../../tests/data/ucd/PropertyAliases.txt")).lines()
+        val f = line.split(";")
+
+        if line.starts_with("#") || f.len < 2 then continue
+
+        Property.from_name(f[1]) match
+            None -> continue
+            Some(p) ->
+                assert_eq(p.short_name(), f[0].trim())
+                assert_eq(p.long_name(), f[1].trim())
+
+                for name in f do assert(Property.from_name(name) == Some(p), name)
+
+                count += 1
+
+    assert_eq(count, property_names.len)
+    assert_eq(count, 47)
+
+@test
+property_names_both_ways()
+    assert_eq(Property.WhiteSpace.short_name(), "WSpace")
+    assert_eq(Property.WhiteSpace.long_name(), "White_Space")
+    assert_eq(Property.WhiteSpace.to_string(), "WhiteSpace")
+    assert(Property.from_name("space") == Some(Property.WhiteSpace))
+    assert(Property.from_name("mcm") == Some(Property.ModifierCombiningMark))
+    assert(Property.from_name("XID_Start") == None)
+    assert(Property.from_name("Other_Math") == None)
+
+@test
+properties_by_hand()
+    assert(has_property('-', Dash))
+    assert(!has_property('_', Dash))
+    assert(has_property(' ', WhiteSpace))
+    assert(has_property('\u{85}', WhiteSpace))
+    assert(!has_property('\u{200B}', WhiteSpace))
+    assert(has_property('f', HexDigit))
+    assert(!has_property('g', HexDigit))
+    assert(has_property('漢', Ideographic))
+    assert(has_property('+', Math))
+    assert(has_property('+', PatternSyntax))
+    assert(has_property('é', Alphabetic))
+    assert(has_property('é', Lowercase))
+    assert(has_property('É', Uppercase))
+    assert(has_property('\u{AA}', Lowercase))
+    assert(has_property('\u{654}', ModifierCombiningMark))
+    assert(!has_property('\u{653}', ModifierCombiningMark))
+    assert(has_property('i', SoftDotted))
+    assert(has_property('?', SentenceTerminal))
+
+/** An unassigned code point has no property but the ones given in advance. */
+@test
+properties_of_unassigned_code_points()
+    for i in 0..<property_names.len
+        val p = Property(u8(i))
+
+        assert(!has_property('\u{378}', p), p.long_name())
+        assert(!has_property('\u{E000}', p), p.long_name())
+
+    assert(has_property('\u{FFFF}', NoncharacterCodePoint))
+    assert(has_property('\u{10FFFF}', NoncharacterCodePoint))
+    assert(has_property('\u{E0FFF}', DefaultIgnorableCodePoint))
+    assert(has_property('\u{2BFF}', PatternSyntax))
+
+@test
+property_tables_are_of_this_version()
+    assert_eq(unicode_version, "18.0.0")

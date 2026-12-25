@@ -1,0 +1,70 @@
+module sh.sysl.unicode.bidi
+@tests
+
+import sh.sysl.unicode.names.{ucd_check, ucd_check_names, ucd_text}
+
+@test
+bidi_class_of_every_code_point_is_the_files()
+    val listed = ucd_check(ucd_text(embed("../../../../tests/data/ucd/DerivedBidiClass.txt")), cp -> bidi_names[usize(bidi_at(cp))])
+
+    assert_eq(listed, 314_176)
+
+    for cp in 0u32..0x10FFFF
+        if cp < 0xD800 || cp > 0xDFFF then assert(u8(bidi_class(char(cp))) == bidi_at(cp))
+
+@test
+bidi_names_are_the_databases()
+    ucd_check_names("bc", bidi_names, s -> BidiClass.from_name(s).map(x -> usize(x)))
+
+@test
+bidi_names_both_ways()
+    assert_eq(BidiClass.AL.short_name(), "AL")
+    assert_eq(BidiClass.AL.long_name(), "Arabic_Letter")
+    assert_eq(BidiClass.NSM.to_string(), "NSM")
+    assert(BidiClass.from_name("nonspacing mark") == Some(BidiClass.NSM))
+    assert(BidiClass.from_name("LTR") == None)
+
+@test
+bidi_class_by_hand()
+    assert(bidi_class('a') == L)
+    assert(bidi_class('א') == R)
+    assert(bidi_class('ا') == AL)
+    assert(bidi_class('7') == EN)
+    assert(bidi_class('\u{661}') == AN)
+    assert(bidi_class('+') == ES)
+    assert(bidi_class('$') == ET)
+    assert(bidi_class(',') == CS)
+    assert(bidi_class('\u{301}') == NSM)
+    assert(bidi_class('\u{200D}') == BN)
+    assert(bidi_class('\n') == B)
+    assert(bidi_class('\t') == S)
+    assert(bidi_class(' ') == WS)
+    assert(bidi_class('!') == ON)
+    assert(bidi_class('\u{2067}') == RLI)
+    assert(bidi_class('\u{2069}') == PDI)
+
+/** Unassigned code points take their block's default, noncharacters and default ignorables are `BN`,
+ * and the rest are `L`.
+ */
+@test
+bidi_defaults_depend_on_the_block()
+    assert(bidi_class('\u{378}') == L)
+    assert(bidi_class('\u{5FF}') == R)
+    assert(bidi_class('\u{7BF}') == AL)
+    assert(bidi_class('\u{7FB}') == R)
+    assert(bidi_class('\u{20CF}') == ET)
+    assert(bidi_class('\u{10CFF}') == R)
+    assert(bidi_class('\u{10D3F}') == AL)
+    assert(bidi_class('\u{1E7FF}') == L)
+    assert(bidi_class('\u{1EFFF}') == R)
+    assert(bidi_class('\u{1F000}') == ON)
+    assert(bidi_class('\u{E000}') == L)
+    assert(bidi_class('\u{FFFF}') == BN)
+    assert(bidi_class('\u{E0FFF}') == BN)
+    assert(bidi_class('\u{10FFFD}') == L)
+    assert(bidi_class('\u{10FFFF}') == BN)
+    assert_eq(bidi_at(0xD800), u8(BidiClass.L))
+
+@test
+bidi_tables_are_of_this_version()
+    assert_eq(unicode_version, "18.0.0")

@@ -1,0 +1,534 @@
+// Writes the character property tables from the Unicode Character Database:
+//
+//   properties <version> <ucd dir> <package dir>
+//
+// `<ucd dir>` holds the version's files, from https://www.unicode.org/Public/<version>/ucd/ (with
+// `DerivedBidiClass.txt` from its `extracted/`), and `<package dir>` is the directory the package's
+// modules are under, `sh/sysl/unicode`. Each module gets one generated `tables.sysl`: the enum of a
+// property's values, their names, and the lookup tables. Its header says what each table holds.
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.container.{Map, map}
+import sysl.fs.{read_text, write_text}
+import sysl.text.{StrBuilder, parse_int_base, str_builder, to_upper}
+
+const CodeSpace: usize = 0x110000
+
+/** One data line of a UCD file: a range of code points and the fields after it. */
+struct Row
+    lo: usize
+    hi: usize
+    fields: Buf[string]
+
+/** One value of an enumerated property: its short and long names, and any further aliases. */
+struct Value
+    short: string
+    long: string
+    more: Buf[string]
+
+/** A property's values in the order of the generated enum, and each name's place in it. The value
+ * an unlisted code point has comes first, so that it is the enum's zero.
+ */
+struct Values
+    list: Buf[Value]
+    by_name: Map[string, usize]
+
+/** A three-stage table over the code space: 512 code points to an entry of `stage1`, 16 to an entry of
+ * `stage2`, one to an entry of `stage3`. Code points from `limit` up have the value 0.
+ */
+struct Trie
+    limit: usize
+    stage1: Buf[u64]
+    stage2: Buf[u64]
+    stage3: Buf[u64]
+
+main(args: []string)
+    if args.len != 4
+        eprints("usage: properties <unicode version> <ucd dir> <package dir>\n")
+        exit(2)
+
+    val version = args[1]
+    val ucd = args[2]
+    val out = args[3]
+    val aliases = read_text(ucd + "/PropertyValueAliases.txt").unwrap()
+
+    write_text(out + "/scripts/tables.sysl", scripts(version, ucd, aliases)).unwrap()
+    write_text(out + "/bidi/tables.sysl", bidi(version, ucd, aliases)).unwrap()
+    write_text(out + "/linebreaking/tables.sysl", linebreaking(version, ucd, aliases)).unwrap()
+    write_text(out + "/indic/tables.sysl", indic(version, ucd, aliases)).unwrap()
+    write_text(out + "/properties/tables.sysl", binary(version, ucd)).unwrap()
+    write_text(out + "/arabic/tables.sysl", arabic(version, ucd)).unwrap()
+
+// Reading
+
+private hex(s: string) -> usize = usize(parse_int_base(s.trim(), 16).unwrap())
+
+private range_of(s: string) -> (usize, usize) = s.index_of("..") match
+    Some(k) -> (hex(s[0..<k]), hex(s[k + 2..<s.len]))
+    None -> (hex(s), hex(s))
+
+private fields_of(line: string) -> Buf[string]
+    val out: Buf[string] = buf()
+
+    for part in line.split(";") do out.push(part.trim())
+
+    out
+
+/** The data lines of a UCD file, or its `@missing` lines, which give the default values. */
+private rows(text: string, missing: bool) -> Buf[Row]
+    val out: Buf[Row] = buf()
+
+    for whole in text.lines()
+        var line = whole
+
+        if missing
+            if !whole.starts_with("# @missing:") then continue
+
+            line = whole["# @missing:".len..<whole.len]
+        else
+            whole.index_of("#") match
+                Some(k) -> line = whole[0..<k]
+                None -> ()
+
+        if line.trim().len == 0 then continue
+
+        val f = fields_of(line)
+        val (lo, hi) = range_of(f[0])
+        val rest: Buf[string] = buf()
+
+        for i in 1..<f.len() do rest.push(f[i])
+
+        out.push(Row(lo, hi, rest))
+
+    out
+
+/** The values `PropertyValueAliases.txt` gives `property`, `first` (a short name) at the head. */
+private values_of(aliases: string, property: string, first: string) -> Values
+    val list: Buf[Value] = buf()
+
+    for head in [true, false]
+        for whole in aliases.lines()
+            if whole.starts_with("#") then continue
+
+            val line = whole.index_of("#") match
+                Some(k) -> whole[0..<k]
+                None -> whole
+            val f = fields_of(line)
+
+            if f.len() < 3 || f[0] != property || (f[1] == first) != head then continue
+
+            val more: Buf[string] = buf()
+
+            for i in 3..<f.len() do more.push(f[i])
+
+            list.push(Value(f[1], f[2], more))
+
+    val by_name: Map[string, usize] = map()
+
+    for i in 0..<list.len()
+        by_name.put(list[i].short, i)
+        by_name.put(list[i].long, i)
+
+    Values(list, by_name)
+
+/** Every code point's value: the file's `@missing` lines in order, later ones over earlier ones,
+ * and then its data lines.
+ */
+private assign(text: string, vals: Values) -> Buf[u64]
+    val of = buf_filled(CodeSpace, 0u64)
+
+    for missing in [true, false]
+        for r in rows(text, missing)
+            val v = u64(vals.by_name.get(r.fields[0]).unwrap())
+
+            for cp in r.lo..<r.hi + 1 do of[cp] = v
+
+    of
+
+// Tables
+
+private block_key(xs: Buf[u64], at: usize, size: usize) -> string
+    var key = str_builder()
+
+    for k in 0..<size
+        key.push_uint(xs[at + k])
+        key.push_char(',')
+
+    key.finish()
+
+/** `xs` in blocks of `size`, each distinct block once: the index of each block, and the blocks. */
+private share(xs: Buf[u64], size: usize) -> (Buf[u64], Buf[u64])
+    val index: Buf[u64] = buf()
+    val blocks: Buf[u64] = buf()
+    val seen: Map[string, u64] = map()
+    var at = 0usize
+
+    while at < xs.len()
+        val key = block_key(xs, at, size)
+
+        seen.get(key) match
+            Some(ix) -> index.push(ix)
+            None ->
+                val ix = u64(blocks.len() / size)
+
+                seen.put(key, ix)
+                index.push(ix)
+
+                for k in 0..<size do blocks.push(xs[at + k])
+
+        at += size
+
+    (index, blocks)
+
+private trie(of: Buf[u64]) -> Trie
+    var limit = CodeSpace
+
+    while limit > 0 && of[limit - 1] == 0 do limit -= 1
+
+    limit = (limit + 511) / 512 * 512
+
+    val used: Buf[u64] = buf()
+
+    for cp in 0..<limit do used.push(of[cp])
+
+    val (middle, stage3) = share(used, 16)
+    val (stage1, stage2) = share(middle, 32)
+
+    Trie(limit, stage1, stage2, stage3)
+
+// Writing
+
+private header(sb: *StrBuilder, module_name: string, version: string, files: string)
+    sb.push(s"module sh.sysl.unicode.$module_name\n\n")
+    sb.push(s"// Generated from the Unicode Character Database, version $version:\n")
+    sb.push(s"// $files.\n")
+    sb.push("// Not edited by hand: with the version's files from https://www.unicode.org/Public/<version>/ucd/\n")
+    sb.push("// in a directory, run at the repository root\n")
+    sb.push("//\n")
+    sb.push(s"//   sysl run tools/properties -- $version <ucd dir> sh/sysl/unicode\n")
+    sb.push("//\n")
+    sb.push("// The data is Copyright (c) 1991-2026 Unicode, Inc., used under the Unicode License v3\n")
+    sb.push("// (`LICENSE-UNICODE`).\n\n")
+    sb.push("/** The version of the Unicode Character Database this module's tables are generated from. */\n")
+    sb.push(s"val unicode_version = \"$version\"\n\n")
+
+/** The narrowest unsigned type that holds every element. */
+private width(xs: Buf[u64]) -> string
+    var top = 0u64
+
+    for x in xs
+        if x > top then top = x
+
+    if top < 0x100 then "u8" elif top < 0x10000 then "u16" elif top < 0x100000000 then "u32" else "u64"
+
+/** One table as a `val` array: the first element carries the type. */
+private emit(sb: *StrBuilder, scope: string, name: string, ty: string, xs: Buf[u64], doc: string)
+    sb.push(s"/** $doc */\n")
+    sb.push(s"private[$scope] val $name = [")
+
+    var column = 0usize
+
+    for i in 0..<xs.len()
+        if i > 0 then sb.push(",")
+
+        if column >= 88
+            sb.push("\n    ")
+            column = 0
+        elif i > 0
+            sb.push(" ")
+
+        val h = f"0x${xs[i]}%X"
+
+        sb.push(h)
+        column += h.len + 2
+
+        if i == 0 then sb.push(ty)
+
+    sb.push("]\n\n")
+
+/** The three stages and the function that reads them, `<prefix>_at`. */
+private emit_trie(sb: *StrBuilder, scope: string, prefix: string, t: Trie, what: string)
+    val ty = width(t.stage3)
+
+    emit(sb, scope, prefix + "_stage1", width(t.stage1), t.stage1,
+         s"For each run of 512 code points below ${f"0x${t.limit}%X"}, its block of 32 in `${prefix}_stage2`.")
+    emit(sb, scope, prefix + "_stage2", width(t.stage2), t.stage2,
+         s"For each run of 16 code points, its block in `${prefix}_stage3`.")
+    emit(sb, scope, prefix + "_stage3", ty, t.stage3, s"For each code point, $what.")
+    sb.push(s"private[$scope] ${prefix}_at(cp: u32) -> $ty\n")
+
+    if t.limit < CodeSpace then sb.push(f"    if cp >= 0x${t.limit}%X then return 0\n\n")
+
+    sb.push(s"    val middle = usize(${prefix}_stage1[usize(cp >> 9)]) << 5 | usize(cp >> 4 & 31)\n")
+    sb.push(s"    val last = usize(${prefix}_stage2[middle]) << 4 | usize(cp & 15)\n\n")
+    sb.push(s"    ${prefix}_stage3[last]\n\n")
+
+/** A property value's name as a variant's: `Consonant_Dead` is `ConsonantDead`. */
+private camel(name: string) -> string
+    var sb = str_builder()
+
+    for part in name.split("_")
+        if part.len == 0 then continue
+
+        sb.push(to_upper(part[0..<1]))
+        sb.push(part[1..<part.len])
+
+    sb.finish()
+
+/** The enum of `vals` and the table of their names, short and long, in the enum's order. A variant
+ * is a value's short name, or its long one in capitals and small letters.
+ */
+private emit_enum(sb: *StrBuilder, scope: string, name: string, table: string, vals: Values, long: bool, doc: string)
+    sb.push(s"/** $doc */\n")
+    sb.push(s"enum $name: u8 derives Display\n")
+
+    for i in 0..<vals.list.len()
+        val v = vals.list[i]
+
+        sb.push("    ")
+        sb.push(if long then camel(v.long) else v.short)
+
+        if i == 0 && name != "Property" then sb.push(" = 0")
+        if !long && v.long != v.short then sb.push(s"  // ${v.long}")
+
+        sb.push("\n")
+
+    sb.push(s"end $name\n\n")
+    sb.push(s"/** Each `$name`'s short and long names, in the enum's order. */\n")
+    sb.push(s"private[$scope] val ${table}_names = [\n")
+
+    for i in 0..<vals.list.len()
+        if i > 0 then sb.push(",\n")
+
+        sb.push(s"    (\"${vals.list[i].short}\", \"${vals.list[i].long}\")")
+
+    sb.push("]\n\n")
+
+    var more = 0
+
+    for v in vals.list do more += int(v.more.len())
+
+    if more == 0 then return
+
+    sb.push(s"/** The further aliases of a `$name`, and the variant each one names. */\n")
+    sb.push(s"private[$scope] val ${table}_more_names = [")
+
+    var first = true
+
+    for v in vals.list
+        for alias in v.more
+            if !first then sb.push(", ")
+
+            sb.push(s"(\"$alias\", $name.${if long then camel(v.long) else v.short})")
+            first = false
+
+    sb.push("]\n\n")
+
+/** The file's text without its last empty line. */
+private finished(sb: *StrBuilder) -> string
+    val s = sb.finish()
+
+    s[0..<s.len - 1]
+
+// The modules
+
+private scripts(version: string, ucd: string, aliases: string) -> string
+    val vals = values_of(aliases, "sc", "Zzzz")
+    val of = assign(read_text(ucd + "/Scripts.txt").unwrap(), vals)
+    val n = vals.list.len()
+
+    // Set k below n is the one script k; the listed sets follow, each distinct one once.
+    val sets: Buf[u64] = buf()
+    val starts: Buf[u64] = buf()
+    val seen: Map[string, u64] = map()
+    val set_of = buf_filled(CodeSpace, 0u64)
+
+    for k in 0..<n do sets.push(u64(k))
+
+    for r in rows(read_text(ucd + "/ScriptExtensions.txt").unwrap(), false)
+        val names = r.fields[0]
+        val ix = seen.get(names) match
+            Some(ix) -> ix
+            None ->
+                starts.push(u64(sets.len()))
+
+                for name in names.fields() do sets.push(u64(vals.by_name.get(name).unwrap()))
+
+                seen.put(names, u64(starts.len()))
+                u64(starts.len())
+
+        for cp in r.lo..<r.hi + 1 do set_of[cp] = ix
+
+    starts.push(u64(sets.len()))
+
+    var sb = str_builder()
+
+    header(&sb, "scripts", version, "`Scripts.txt`, `ScriptExtensions.txt`, `PropertyValueAliases.txt`")
+    emit_enum(&sb, "scripts", "Script", "script", vals, false,
+              "A script (UAX #24), named by its ISO 15924 code. `Zyyy` is Common, `Zinh` Inherited and `Zzzz`\n * Unknown, the value of an unassigned code point.")
+    emit_trie(&sb, "scripts", "script", trie(of), "its `Script`")
+    emit_trie(&sb, "scripts", "script_set", trie(set_of),
+              "its set of `Script_Extensions`, numbered from 1, or 0 for none of its own")
+    emit(&sb, "scripts", "script_set_starts", width(starts), starts,
+         "Where set k + 1 starts in `script_sets`; it ends where the next one starts.")
+    sb.push("/** Every script in the enum's order, each a set of one, and then the sets of `Script_Extensions`. */\n")
+    sb.push(s"private[scripts] val script_sets: [${sets.len()}]Script = [")
+
+    for i in 0..<sets.len()
+        if i > 0 then sb.push(",")
+        if i > 0 && i % 14 == 0 then sb.push("\n    ") elif i > 0 then sb.push(" ")
+
+        sb.push(vals.list[usize(sets[i])].short)
+
+    sb.push("]\n\n")
+    finished(&sb)
+
+private bidi(version: string, ucd: string, aliases: string) -> string
+    val vals = values_of(aliases, "bc", "L")
+    var sb = str_builder()
+
+    header(&sb, "bidi", version, "`extracted/DerivedBidiClass.txt`, `PropertyValueAliases.txt`")
+    emit_enum(&sb, "bidi", "BidiClass", "bidi", vals, false,
+              "A Bidi_Class (UAX #9), named by its short alias.")
+    emit_trie(&sb, "bidi", "bidi", trie(assign(read_text(ucd + "/DerivedBidiClass.txt").unwrap(), vals)),
+              "its `BidiClass`")
+    finished(&sb)
+
+private linebreaking(version: string, ucd: string, aliases: string) -> string
+    val vals = values_of(aliases, "lb", "XX")
+    var sb = str_builder()
+
+    header(&sb, "linebreaking", version, "`LineBreak.txt`, `PropertyValueAliases.txt`")
+    emit_enum(&sb, "linebreaking", "LineBreak", "line_break", vals, false,
+              "A Line_Break class (UAX #14), named by its short alias.")
+    emit_trie(&sb, "linebreaking", "line_break", trie(assign(read_text(ucd + "/LineBreak.txt").unwrap(), vals)),
+              "its `LineBreak`")
+    finished(&sb)
+
+private indic(version: string, ucd: string, aliases: string) -> string
+    val syllabic = values_of(aliases, "InSC", "Other")
+    val positional = values_of(aliases, "InPC", "NA")
+    val s = assign(read_text(ucd + "/IndicSyllabicCategory.txt").unwrap(), syllabic)
+    val p = assign(read_text(ucd + "/IndicPositionalCategory.txt").unwrap(), positional)
+
+    // One table answers both properties: a code point's pair of values, by the pair's number.
+    val pairs_s: Buf[u64] = buf()
+    val pairs_p: Buf[u64] = buf()
+    val seen: Map[u64, u64] = map()
+    val of = buf_filled(CodeSpace, 0u64)
+
+    for cp in 0..<CodeSpace
+        val key = s[cp] << 8 | p[cp]
+
+        of[cp] = seen.get(key) match
+            Some(ix) -> ix
+            None ->
+                val ix = u64(pairs_s.len())
+
+                seen.put(key, ix)
+                pairs_s.push(s[cp])
+                pairs_p.push(p[cp])
+                ix
+
+    var sb = str_builder()
+
+    header(&sb, "indic", version, "`IndicSyllabicCategory.txt`, `IndicPositionalCategory.txt`, `PropertyValueAliases.txt`")
+    emit_enum(&sb, "indic", "IndicSyllabicCategory", "indic_syllabic", syllabic, true,
+              "An Indic_Syllabic_Category: what a character does in a syllable of an Indic script.")
+    emit_enum(&sb, "indic", "IndicPositionalCategory", "indic_positional", positional, true,
+              "An Indic_Positional_Category: where a dependent vowel, or another mark, is placed around its\n * base.")
+    emit_trie(&sb, "indic", "indic", trie(of), "its pair of categories, a place in the two tables below")
+    emit(&sb, "indic", "indic_pair_syllabic", "u8", pairs_s, "Each pair's `IndicSyllabicCategory`.")
+    emit(&sb, "indic", "indic_pair_positional", "u8", pairs_p, "Each pair's `IndicPositionalCategory`.")
+    finished(&sb)
+
+/** The binary properties the module leaves out: the `Other_*` ones, which only contribute to a
+ * derived property, the two `sysl.unicode` answers, and `InCB`, which is not binary.
+ */
+private left_out(name: string) -> bool =
+    name.starts_with("Other_") || name == "XID_Start" || name == "XID_Continue" || name == "InCB"
+
+private binary(version: string, ucd: string) -> string
+    val listed: Buf[Row] = buf()
+    val present: Map[string, bool] = map()
+
+    for file in ["/PropList.txt", "/DerivedCoreProperties.txt"]
+        for r in rows(read_text(ucd + file).unwrap(), false)
+            if left_out(r.fields[0]) then continue
+
+            present.put(r.fields[0], true)
+            listed.push(r)
+
+    // `PropertyAliases.txt` has the names, long after short.
+    val names: Buf[Value] = buf()
+    val by_name: Map[string, usize] = map()
+
+    for whole in read_text(ucd + "/PropertyAliases.txt").unwrap().lines()
+        if whole.starts_with("#") || whole.trim().len == 0 then continue
+
+        val f = fields_of(whole)
+
+        if present.get(f[1]).is_none() then continue
+
+        val more: Buf[string] = buf()
+
+        for i in 2..<f.len() do more.push(f[i])
+
+        by_name.put(f[1], names.len())
+        names.push(Value(f[0], f[1], more))
+
+    assert(names.len() <= 64)
+
+    val bits = buf_filled(CodeSpace, 0u64)
+
+    for r in listed
+        val bit = 1u64 << by_name.get(r.fields[0]).unwrap()
+
+        for cp in r.lo..<r.hi + 1 do bits[cp] = bits[cp] | bit
+
+    val sets: Buf[u64] = buf()
+    val seen: Map[u64, u64] = map()
+    val of = buf_filled(CodeSpace, 0u64)
+
+    sets.push(0)
+    seen.put(0, 0)
+
+    for cp in 0..<CodeSpace
+        of[cp] = seen.get(bits[cp]) match
+            Some(ix) -> ix
+            None ->
+                val ix = u64(sets.len())
+
+                seen.put(bits[cp], ix)
+                sets.push(bits[cp])
+                ix
+
+    var sb = str_builder()
+
+    header(&sb, "properties", version, "`PropList.txt`, `DerivedCoreProperties.txt`, `PropertyAliases.txt`")
+    emit_enum(&sb, "properties", "Property", "property", Values(names, by_name), true,
+              "A binary property of `PropList.txt` or `DerivedCoreProperties.txt`, named by its long name\n * without the underscores.")
+    emit_trie(&sb, "properties", "property", trie(of), "its set of properties, a place in `property_sets`")
+    emit(&sb, "properties", "property_sets", "u64", sets,
+         "Each distinct set of properties: bit n is the `Property` whose number is n.")
+    finished(&sb)
+
+private arabic(version: string, ucd: string) -> string
+    var sb = str_builder()
+
+    header(&sb, "arabic", version, "`PropList.txt`")
+    sb.push("/** The ranges of `Modifier_Combining_Mark`, first and last code points, ascending. */\n")
+    sb.push("private[arabic] val modifier_mark_ranges = [\n")
+
+    var first = true
+
+    for r in rows(read_text(ucd + "/PropList.txt").unwrap(), false)
+        if r.fields[0] != "Modifier_Combining_Mark" then continue
+
+        if !first then sb.push(",\n")
+
+        sb.push(if first then f"    (0x${r.lo}%Xu32, 0x${r.hi}%Xu32)" else f"    (0x${r.lo}%X, 0x${r.hi}%X)")
+        first = false
+
+    sb.push("]\n\n")
+    finished(&sb)

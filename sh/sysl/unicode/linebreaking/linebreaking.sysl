@@ -1,0 +1,31 @@
+module sh.sysl.unicode.linebreaking
+
+import sh.sysl.unicode.names.{find_name, same_name}
+
+// The Line_Break property of UAX #14, over the generated tables of `tables.sysl`, which also declares
+// `LineBreak` itself. Nothing here allocates.
+
+impl LineBreak
+    /** The value's short name in the Unicode Character Database, `"BA"`. */
+    short_name(self) -> string = line_break_names[usize(self)].0
+
+    /** The value's long name in the Unicode Character Database, `"Break_After"`. */
+    long_name(self) -> string = line_break_names[usize(self)].1
+
+    /** The class a short or a long name stands for, `Inseperable` (the database's older spelling of
+     * `Inseparable`) among them. Case, spaces, hyphens and underscores don't count.
+     */
+    from_name(s: string) -> Option[LineBreak]
+        for (alias, class) in line_break_more_names
+            if same_name(alias, s) then return Some(class)
+
+        find_name(line_break_names, s).map(i -> LineBreak(u8(i)))
+
+/** The line breaking class of `c`: the data the algorithm of UAX #14 works on, not a break
+ * opportunity by itself.
+ *
+ * An unassigned code point is `XX`, except where the standard expects ideographs or currency signs: `ID`
+ * in the CJK blocks, the pictographic ranges and planes 2 and 3, and `PR` among the currency
+ * symbols. A private-use character is `XX`.
+ */
+line_break(c: char) -> LineBreak = LineBreak(line_break_at(u32(c)))

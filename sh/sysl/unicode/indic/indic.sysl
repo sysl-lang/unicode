@@ -1,0 +1,48 @@
+module sh.sysl.unicode.indic
+
+import sh.sysl.unicode.names.find_name
+
+// The Indic_Syllabic_Category and Indic_Positional_Category properties, over the generated tables of
+// `tables.sysl`, which also declares the two enums. A shaping engine reads both for every character
+// of an Indic syllable, so one table holds the pair. Nothing here allocates.
+
+impl IndicSyllabicCategory
+    /** The value's name in the Unicode Character Database, `"Vowel_Dependent"`. This property's values
+     * have one name each, so `long_name` answers the same.
+     */
+    short_name(self) -> string = indic_syllabic_names[usize(self)].0
+
+    /** The value's name in the Unicode Character Database, `"Vowel_Dependent"`. */
+    long_name(self) -> string = indic_syllabic_names[usize(self)].1
+
+    /** The category a name stands for. Case, spaces, hyphens and underscores don't count. */
+    from_name(s: string) -> Option[IndicSyllabicCategory] =
+        find_name(indic_syllabic_names, s).map(i -> IndicSyllabicCategory(u8(i)))
+
+impl IndicPositionalCategory
+    /** The value's short name in the Unicode Character Database: `"NA"` for `NotApplicable`, and the
+     * long name for the others, which have no shorter one.
+     */
+    short_name(self) -> string = indic_positional_names[usize(self)].0
+
+    /** The value's long name in the Unicode Character Database, `"Top_And_Right"`. */
+    long_name(self) -> string = indic_positional_names[usize(self)].1
+
+    /** The category a short or a long name stands for. Case, spaces, hyphens and underscores don't
+     * count.
+     */
+    from_name(s: string) -> Option[IndicPositionalCategory] =
+        find_name(indic_positional_names, s).map(i -> IndicPositionalCategory(u8(i)))
+
+/** What `c` does in a syllable of an Indic script: `Consonant`, `Virama`, `VowelDependent` and the rest.
+ * A character with no such part, an unassigned one included, is `Other`.
+ */
+indic_syllabic_category(c: char) -> IndicSyllabicCategory =
+    IndicSyllabicCategory(indic_pair_syllabic[usize(indic_at(u32(c)))])
+
+/** Where `c` is placed around its base: `Left` for a vowel sign drawn before the consonant it follows
+ * in the text. A character that isn't placed that way, an unassigned one included, is
+ * `NotApplicable`.
+ */
+indic_positional_category(c: char) -> IndicPositionalCategory =
+    IndicPositionalCategory(indic_pair_positional[usize(indic_at(u32(c)))])

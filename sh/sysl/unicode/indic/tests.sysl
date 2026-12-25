@@ -1,0 +1,72 @@
+module sh.sysl.unicode.indic
+@tests
+
+import sh.sysl.unicode.names.{ucd_check, ucd_check_names, ucd_text}
+
+@test
+indic_syllabic_category_of_every_code_point_is_the_files()
+    val listed = ucd_check(ucd_text(embed("../../../../tests/data/ucd/IndicSyllabicCategory.txt")),
+                           cp -> indic_syllabic_names[usize(indic_pair_syllabic[usize(indic_at(cp))])])
+
+    assert_eq(listed, 4861)
+
+@test
+indic_positional_category_of_every_code_point_is_the_files()
+    val listed = ucd_check(ucd_text(embed("../../../../tests/data/ucd/IndicPositionalCategory.txt")),
+                           cp -> indic_positional_names[usize(indic_pair_positional[usize(indic_at(cp))])])
+
+    assert_eq(listed, 1302)
+
+@test
+indic_functions_read_the_tables_for_every_character()
+    for cp in 0u32..0x10FFFF
+        if cp >= 0xD800 && cp <= 0xDFFF then continue
+
+        val pair = usize(indic_at(cp))
+
+        assert(u8(indic_syllabic_category(char(cp))) == indic_pair_syllabic[pair])
+        assert(u8(indic_positional_category(char(cp))) == indic_pair_positional[pair])
+
+@test
+indic_names_are_the_databases()
+    ucd_check_names("InSC", indic_syllabic_names, s -> IndicSyllabicCategory.from_name(s).map(x -> usize(x)))
+    ucd_check_names("InPC", indic_positional_names, s -> IndicPositionalCategory.from_name(s).map(x -> usize(x)))
+
+@test
+indic_names_both_ways()
+    assert_eq(IndicSyllabicCategory.VowelDependent.long_name(), "Vowel_Dependent")
+    assert_eq(IndicSyllabicCategory.VowelDependent.short_name(), "Vowel_Dependent")
+    assert_eq(IndicSyllabicCategory.VowelDependent.to_string(), "VowelDependent")
+    assert_eq(IndicPositionalCategory.NotApplicable.short_name(), "NA")
+    assert_eq(IndicPositionalCategory.NotApplicable.long_name(), "Not_Applicable")
+    assert(IndicSyllabicCategory.from_name("vowel dependent") == Some(IndicSyllabicCategory.VowelDependent))
+    assert(IndicPositionalCategory.from_name("na") == Some(IndicPositionalCategory.NotApplicable))
+    assert(IndicPositionalCategory.from_name("Middle") == None)
+
+@test
+indic_by_hand()
+    assert(indic_syllabic_category('क') == Consonant)
+    assert(indic_positional_category('क') == NotApplicable)
+    assert(indic_syllabic_category('\u{94D}') == Virama)
+    assert(indic_positional_category('\u{94D}') == Bottom)
+    assert(indic_syllabic_category('\u{93E}') == VowelDependent)
+    assert(indic_positional_category('\u{93E}') == Right)
+    assert(indic_syllabic_category('\u{93F}') == VowelDependent)
+    assert(indic_positional_category('\u{93F}') == Left)
+    assert(indic_syllabic_category('\u{902}') == Bindu)
+    assert(indic_positional_category('\u{902}') == Top)
+    assert(indic_positional_category('เ') == VisualOrderLeft)
+    assert(indic_syllabic_category('अ') == VowelIndependent)
+
+/** The files' defaults are `Other` and `Not_Applicable`. */
+@test
+indic_defaults()
+    for c in ['a', '\u{378}', '\u{E000}', '\u{10FFFF}']
+        assert(indic_syllabic_category(c) == Other)
+        assert(indic_positional_category(c) == NotApplicable)
+
+    assert_eq(indic_at(0xD800), 0)
+
+@test
+indic_tables_are_of_this_version()
+    assert_eq(unicode_version, "18.0.0")

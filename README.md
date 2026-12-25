@@ -15,13 +15,19 @@ Unicode algorithms and data for sysl, written in pure sysl. There is no C.
   `collator("de-u-co-phonebk")`, BCP 47 tags with locale fallback and every `-u-` collation keyword —
   passing every line of ICU's `collationtest.txt`, its locale and `[import]` blocks among them. Both
   roots' tables and their lookups are public too.
+- **Character properties** — Script and Script_Extensions (UAX #24), Bidi_Class (UAX #9), Line_Break
+  (UAX #14), Indic_Syllabic_Category and Indic_Positional_Category, and 47 binary properties, White_Space
+  and Modifier_Combining_Mark among them. Each is checked against its file for every code point from
+  0 to 10FFFF. They allocate nothing, and a program links only the tables it reads.
+- **Arabic mark reordering (UAX #53, formerly UTR #53)** — `reorder_marks`, the order in which a renderer
+  draws the marks of an Arabic letter.
 
 *An independent sysl package for the Unicode Standard. It is not affiliated with or endorsed by
 Unicode, Inc.*
 
 ```
 dependencies {
-  unicode { git = "github.com/sysl-lang/unicode", version = "0.1.0" }
+  unicode { git = "github.com/sysl-lang/unicode", version = "0.2.0" }
 }
 ```
 
@@ -35,7 +41,7 @@ dependencies {
 | CLDR root in UCA form (`allkeys_CLDR.txt`, read only by the conformance tests) | CLDR 49, UCA 18.0.0 |
 | Per-locale tailorings (`common/collation/*.xml`, parent locales, likely subtags, aliases) | CLDR 49 |
 
-`unicode_version`, `ducet_version`, `cldr_root_version` and `cldr_collation_version` (in
+`unicode_version` (in `normalization` and in each of the property modules), `ducet_version`, `cldr_root_version` and `cldr_collation_version` (in
 `sh.sysl.unicode.collation.locales`) answer the versions the tables were generated from.
 
 ## Use
@@ -71,6 +77,28 @@ collator("zh-TW").unwrap()                        // Chinese by stroke count, fr
 collator("en-u-kn-ks-level1").unwrap().compare("a10", "A9")   // 1: numeric, case ignored
 ```
 
+```sysl
+import sh.sysl.unicode.scripts.{Script, has_script, script, script_extensions}
+import sh.sysl.unicode.bidi.{BidiClass, bidi_class}
+import sh.sysl.unicode.linebreaking.{LineBreak, line_break}
+import sh.sysl.unicode.indic.{indic_positional_category, indic_syllabic_category}
+import sh.sysl.unicode.properties.{Property, has_property}
+import sh.sysl.unicode.arabic.reorder_marks
+
+script('я')                               // Cyrl
+script('я').long_name()                   // "Cyrillic"
+Script.from_name("Old Italic")            // Some(Ital)
+script_extensions('\u{30FC}')             // [Hira, Kana]; script('\u{30FC}') is Zyyy, Common
+has_script('\u{964}', Script.Deva)        // true: the danda is used with Devanagari, and with others
+bidi_class('א')                           // R
+bidi_class('\u{5FF}')                     // R: unassigned, in the Hebrew block
+line_break('漢') == LineBreak.ID          // true
+indic_syllabic_category('\u{93F}')        // VowelDependent
+indic_positional_category('\u{93F}')      // Left: drawn before its consonant
+has_property('-', Property.Dash)          // true
+reorder_marks("\u{627}\u{64F}\u{654}")    // "\u{627}\u{654}\u{64F}": the hamza goes under the damma
+```
+
 ## API
 
 **`sh.sysl.unicode.normalization`**
@@ -85,6 +113,76 @@ collator("en-u-kn-ks-level1").unwrap().compare("a10", "A9")   // 1: numeric, cas
 | `is_normalized(s, form) -> bool` | the quick check, settled by full normalization only on `Maybe` |
 | `combining_class(cp) -> u8` | the canonical combining class |
 | `unicode_version` | the UCD version of the tables |
+
+**The property modules.** Each has the enum of its property's values, a function from a `char` to one of
+them, and `unicode_version`. A code point the database doesn't list has the value its file's
+`@missing` lines give.
+
+| | |
+|---|---|
+| **`sh.sysl.unicode.scripts`** | |
+| `Script` | 179 scripts by ISO 15924 code: `Latn`, `Arab`, `Hani`; `Zyyy` is Common, `Zinh` Inherited, `Zzzz` Unknown |
+| `script(c) -> Script` | the one script of `c`; `Zzzz` for an unassigned or private-use code point |
+| `script_extensions(c) -> []const Script` | every script `c` is used with, never empty, as a view of the table |
+| `has_script(c, s) -> bool` | whether `s` is one of them |
+| **`sh.sysl.unicode.bidi`** | |
+| `BidiClass`, `bidi_class(c)` | the 23 classes by short alias: `L`, `R`, `AL`; an unassigned code point's depends on its block |
+| **`sh.sysl.unicode.linebreaking`** | |
+| `LineBreak`, `line_break(c)` | the 49 classes by short alias: `AL`, `ID`, `BA`; unassigned is `XX`, or `ID` or `PR` in the blocks UAX #14 names |
+| **`sh.sysl.unicode.indic`** | |
+| `IndicSyllabicCategory`, `indic_syllabic_category(c)` | the 37 categories by name: `Consonant`, `VowelDependent`; `Other` by default |
+| `IndicPositionalCategory`, `indic_positional_category(c)` | the 16 positions by name: `Left`, `TopAndRight`; `NotApplicable` by default |
+| **`sh.sysl.unicode.properties`** | |
+| `Property`, `has_property(c, p) -> bool` | 47 binary properties of `PropList.txt` and `DerivedCoreProperties.txt` by name: `WhiteSpace`, `Dash`, `DefaultIgnorableCodePoint` |
+| **`sh.sysl.unicode.arabic`** | |
+| `is_modifier_combining_mark(c) -> bool` | the property AMTRA reads, from 12 ranges of its own rather than the whole table of binary properties |
+| `reorder_marks(s) -> string` | AMTRA over text in any normalization form |
+| `reorder_nfd_marks(cps: []u32) -> bool` | the same in place, over code points already in NFD; whether any mark moved. It allocates nothing |
+
+Every enum has `short_name()` and `long_name()`, the names of the Unicode Character Database (`"Latn"`
+and `"Latin"`, `"NA"` and `"Not_Applicable"`), and `from_name(s) -> Option[…]`, which reads either name
+and the file's further aliases (`Qaai`, `Inseperable`, `space`) without regard to case, spaces, hyphens and
+underscores. It does not drop an initial `is`. The value an unlisted code point has is the enum's
+zero.
+
+`reorder_marks` is for a renderer: its answer is canonically equivalent to the text but in no normalization
+form, and it is not for storing. It doesn't recombine a letter with its first mark, which UAX #53 leaves
+to the implementation.
+
+Left out: the `Other_*` properties, which only contribute to derived ones; `XID_Start`, `XID_Continue`, general
+category, case and grapheme segmentation, which the standard library's `sysl.unicode` answers;
+`Indic_Conjunct_Break`, which is not binary and serves grapheme segmentation alone; `Bidi_Mirrored` and the
+bracket pairs; and the algorithms of UAX #9 and UAX #14 themselves.
+
+### The property tables
+
+Each property is a three-stage table: 512 code points to an entry of the first stage, 16 to one of the
+second, one byte to a code point in the third. For Script on an Apple silicon Mac, per character over
+six languages' text:
+
+| | size | lookup |
+|---|---|---|
+| sorted ranges, binary search | 6.9 KB | 13 ns |
+| **three stages** | **20.3 KB** | **1.4 ns** |
+| two stages (blocks of 128) | 47.9 KB | 0.6 ns |
+
+What each function adds to a program that calls it:
+
+| | |
+|---|---|
+| none of them, whether or not a module is imported | 0 |
+| `script` | 20.8 KB |
+| `script` and `script_extensions` | 25.2 KB |
+| `Script`'s names, on top of that | about 11 KB |
+| `bidi_class` | 12.5 KB |
+| `line_break` | 19.3 KB |
+| `indic_syllabic_category` alone, or with `indic_positional_category` | 7.0 KB, 7.4 KB |
+| `has_property`, for one property or for all of them | 23.4 KB |
+| `is_modifier_combining_mark` | 0.4 KB |
+| `reorder_marks`, on top of `nfd`'s 165 KB | 3.8 KB |
+
+(Code and constant data, macOS arm64, `-O2`, sysl 0.23.3.) The tables are constant data, so the modules
+also build for a bare-metal target, and there they link no allocator.
 
 **`sh.sysl.unicode.collation`** — a collation element is a `u32` packed as
 `primary << 15 | secondary << 6 | tertiary << 1 | upper`, the last bit set for an upper-case
@@ -345,6 +443,16 @@ cp <allkeys.txt> tests/data/collation/allkeys.txt
 sysl run tools/collation -- tests/data/collation/allkeys.txt <ucd dir> sh/sysl/unicode/collation/data/data.sysl
 ```
 
+The property modules' `tables.sysl` files, their enums included, come from the files in `tests/data/ucd/`,
+which are the version's own copies; replace those first (see the list under Tests) and run:
+
+```
+sysl run tools/properties -- <version> tests/data/ucd sh/sysl/unicode
+```
+
+A new version can add a value to an enum, which is a breaking change for a program that matches it
+exhaustively.
+
 The CLDR root comes from ICU's `icu4c/source/data/unidata/FractionalUCA.txt` for the matching
 CLDR release, and its run also reads `ucd/Scripts.txt` and `ucd/PropertyValueAliases.txt` from the
 same directory; the test-only module checking the conformance files' printed keys comes from CLDR's
@@ -382,7 +490,7 @@ assertions and the entry counts in the tests, and run `sysl test .`.
 
 ## Tests
 
-`sysl test .` runs 224 tests. For normalization: every line of the vendored
+`sysl test .` runs 272 tests. For normalization: every line of the vendored
 `NormalizationTest.txt` (18.0.0) with all of its invariants and every unlisted code point, random text
 checked against a reference canonical ordering, the quick check against full normalization, Hangul,
 composition exclusions, the surrogate and table boundaries, and each malformed-UTF-8 case. For the
@@ -428,7 +536,33 @@ over superscripts), the identical level and its key, every NFD
 contraction weighed as its entry, contiguous, discontiguous and blocked contractions, Hangul,
 implicit weights at the range edges, each strength, alternate and option, and 3,000 random pairs over
 an adversarial alphabet with the incremental comparison checked against the keys under six option
-sets, one of them the CLDR root at the identical level. The suite also passes under AddressSanitizer
+sets, one of them the CLDR root at the identical level. 
+For the character properties, the vendored UCD files are the oracle, read by a parser of the tests' own: every
+code point from 0 to 10FFFF has the value its file lists, or the one its `@missing` lines give; every
+code point's whole set of binary properties is the files'; and the names of `PropertyValueAliases.txt`
+and `PropertyAliases.txt` are the enums', no more and no fewer, read back in any case and with other
+separators. By hand: common characters of each value, the defaults block by block, and the surrogates.
+For UAX #53: every sequence of the annex's figures, `U+034F` holding a mark outside, every
+normalization form of the input, and 20,000 random mark sequences against a second implementation, each
+answer canonically equivalent to its input.
+
+The files are from `https://www.unicode.org/Public/18.0.0/ucd/` (`DerivedBidiClass.txt` from its
+`extracted/`), unchanged:
+
+| file of `tests/data/ucd/` | SHA-256 |
+|---|---|
+| `Scripts.txt` | `0071fd81b6aeae25f6e8bce8efec3066a6476a91b49bdb2f52dc76e817862a6a` |
+| `ScriptExtensions.txt` | `5c9d34a922f687726f2a8bcf57d49f905987e51f1b21b58c95a00fbe255cec23` |
+| `DerivedBidiClass.txt` | `d9e23222522551348ea1ccfbb4f62efbf98982afb95840f8959c08ed992c5607` |
+| `LineBreak.txt` | `ae8cf1970c73f3f1a12d77852df96c4b2b1723ca8b388e36bb5739250c6849de` |
+| `IndicSyllabicCategory.txt` | `a2b3aacf6b3e7bad4ca351ef985d9543825e20280ff280c25f646d9bc4ce304c` |
+| `IndicPositionalCategory.txt` | `c9ad44d267c317ee0e1ec66cbd4d15033c2964f905d11fc8905915f9a5a9ae52` |
+| `PropList.txt` | `f438f532e8737bb8a2702126cdf9c4af5e357c58c7acf9d9eb2fc7c1a1d955d6` |
+| `DerivedCoreProperties.txt` | `09c928886a178fcafd93c29e4bd59073a058e5a100b716d425cb563ab50f68c9` |
+| `PropertyValueAliases.txt` | `06c4c8eaf7b0bf34abe73b113da1215bd784ac254d4c223600b90267caa4bbbd` |
+| `PropertyAliases.txt` | `83b8df695f9da543dba02b0be2b8bd72f0b52836ad264be113c6d285021ef025` |
+
+The suite also passes under AddressSanitizer
 (`SYSL_EXTRA_CFLAGS="-fsanitize=address -g" sysl test .`, `instrumented: address (1 binary)`).
 
 ## Licence

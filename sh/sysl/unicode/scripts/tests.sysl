@@ -1,0 +1,98 @@
+module sh.sysl.unicode.scripts
+@tests
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sh.sysl.unicode.names.{ucd_check, ucd_check_names, ucd_rows, ucd_text}
+
+private const Scalars: u32 = 0x110000
+
+private is_surrogate(cp: u32) -> bool = cp >= 0xD800 && cp < 0xE000
+
+@test
+script_of_every_code_point_is_the_files()
+    val listed = ucd_check(ucd_text(embed("../../../../tests/data/ucd/Scripts.txt")), cp -> script_names[usize(script_at(cp))])
+
+    assert_eq(listed, 172_873)
+
+    for cp in 0u32..<Scalars
+        if !is_surrogate(cp) then assert(u8(script(char(cp))) == script_at(cp))
+
+/** Where the file lists a set, that set and nothing else, and everywhere else the one script. */
+@test
+script_extensions_of_every_code_point_are_the_files()
+    val listed = buf_filled(0x110000, false)
+    val rows = ucd_rows(ucd_text(embed("../../../../tests/data/ucd/ScriptExtensions.txt")), false)
+
+    assert_eq(rows.len(), 210)
+
+    for r in rows
+        val want: Buf[Script] = buf()
+
+        for name in r.value.fields() do want.push(Script.from_name(name).unwrap())
+
+        for cp in r.lo..r.hi
+            assert(script_extensions(char(cp)) == want.view(), f"$cp%X")
+            listed[usize(cp)] = true
+
+    for cp in 0u32..<Scalars
+        if is_surrogate(cp) then assert_eq(script_set_at(cp), 0)
+        elif !listed[usize(cp)]
+            val got = script_extensions(char(cp))
+
+            assert(got.len == 1 && got[0] == script(char(cp)), f"$cp%X")
+
+@test
+script_names_are_the_databases()
+    ucd_check_names("sc", script_names, s -> Script.from_name(s).map(x -> usize(x)))
+
+@test
+script_names_both_ways()
+    assert_eq(Script.Latn.short_name(), "Latn")
+    assert_eq(Script.Latn.long_name(), "Latin")
+    assert_eq(Script.Ital.long_name(), "Old_Italic")
+    assert_eq(Script.Hang.to_string(), "Hang")
+    assert(Script.from_name("latn") == Some(Script.Latn))
+    assert(Script.from_name("old italic") == Some(Script.Ital))
+    assert(Script.from_name("Qaai") == Some(Script.Zinh))
+    assert(Script.from_name("Qaac") == Some(Script.Copt))
+    assert(Script.from_name("Latin1") == None)
+
+@test
+script_by_hand()
+    assert(script('a') == Latn)
+    assert(script('1') == Zyyy)
+    assert(script('я') == Cyrl)
+    assert(script('α') == Grek)
+    assert(script('ا') == Arab)
+    assert(script('א') == Hebr)
+    assert(script('क') == Deva)
+    assert(script('漢') == Hani)
+    assert(script('ひ') == Hira)
+    assert(script('カ') == Kana)
+    assert(script('한') == Hang)
+    assert(script('\u{301}') == Zinh)
+
+/** The file's default is `Unknown`: unassigned, private use, noncharacters, and the last code point. */
+@test
+script_defaults_to_unknown()
+    for c in ['\u{378}', '\u{E000}', '\u{FFFF}', '\u{E01F0}', '\u{10FFFF}']
+        assert(script(c) == Zzzz)
+        assert(script_extensions(c).len == 1)
+        assert(has_script(c, Zzzz))
+
+    assert_eq(script_at(0xD800), u8(Script.Zzzz))
+
+@test
+script_extensions_by_hand()
+    assert(script_extensions('a') == [Script.Latn])
+    assert(script_extensions('\u{30FC}') == [Script.Hira, Script.Kana])
+    assert(script('\u{30FC}') == Zyyy)
+    assert(has_script('\u{964}', Deva))
+    assert(has_script('\u{964}', Beng))
+    assert(!has_script('\u{964}', Latn))
+    assert(!has_script('\u{964}', Zyyy))
+    assert(has_script('.', Zyyy))
+
+@test
+script_tables_are_of_this_version()
+    assert_eq(unicode_version, "18.0.0")

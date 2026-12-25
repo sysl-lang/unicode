@@ -1,0 +1,29 @@
+module sh.sysl.unicode.arabic
+
+// Generated from the Unicode Character Database, version 18.0.0:
+// `PropList.txt`.
+// Not edited by hand: with the version's files from https://www.unicode.org/Public/<version>/ucd/
+// in a directory, run at the repository root
+//
+//   sysl run tools/properties -- 18.0.0 <ucd dir> sh/sysl/unicode
+//
+// The data is Copyright (c) 1991-2026 Unicode, Inc., used under the Unicode License v3
+// (`LICENSE-UNICODE`).
+
+/** The version of the Unicode Character Database this module's tables are generated from. */
+val unicode_version = "18.0.0"
+
+/** The ranges of `Modifier_Combining_Mark`, first and last code points, ascending. */
+private[arabic] val modifier_mark_ranges = [
+    (0x654u32, 0x655u32),
+    (0x658, 0x658),
+    (0x6DC, 0x6DC),
+    (0x6E3, 0x6E3),
+    (0x6E7, 0x6E8),
+    (0x8CA, 0x8CB),
+    (0x8CD, 0x8CF),
+    (0x8D3, 0x8D3),
+    (0x8F3, 0x8F3),
+    (0x10EF4, 0x10EF4),
+    (0x10EF6, 0x10EF6),
+    (0x10EF9, 0x10EF9)]

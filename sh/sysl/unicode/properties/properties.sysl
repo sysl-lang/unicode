@@ -1,0 +1,32 @@
+module sh.sysl.unicode.properties
+
+import sh.sysl.unicode.names.{find_name, same_name}
+
+// The binary properties of `PropList.txt` and `DerivedCoreProperties.txt`, over the generated tables of
+// `tables.sysl`, which also declares `Property` itself. One table holds all of them, so a program
+// that asks for one property links the data of every one. Nothing here allocates.
+
+impl Property
+    /** The property's short name in the Unicode Character Database, `"WSpace"`. */
+    short_name(self) -> string = property_names[usize(self)].0
+
+    /** The property's long name in the Unicode Character Database, `"White_Space"`. */
+    long_name(self) -> string = property_names[usize(self)].1
+
+    /** The property a short or a long name stands for, or `space`, a further alias of `White_Space`.
+     * Case, spaces, hyphens and underscores don't count.
+     */
+    from_name(s: string) -> Option[Property]
+        for (alias, property) in property_more_names
+            if same_name(alias, s) then return Some(property)
+
+        find_name(property_names, s).map(i -> Property(u8(i)))
+
+/** Whether `c` has the property `p`: `has_property('-', Property.Dash)`.
+ *
+ * An unassigned code point has none, apart from the ones the standard gives in advance:
+ * `NoncharacterCodePoint`, `DefaultIgnorableCodePoint`, `PatternSyntax`, `UnifiedIdeograph` and the
+ * few that follow from them.
+ */
+has_property(c: char, p: Property) -> bool =
+    (property_sets[usize(property_at(u32(c)))] >> u64(u8(p)) & 1) != 0

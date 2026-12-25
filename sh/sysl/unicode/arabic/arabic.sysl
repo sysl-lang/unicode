@@ -1,0 +1,108 @@
+module sh.sysl.unicode.arabic
+
+import sysl.buf.{Buf, buf}
+import sysl.slices.rotate_right
+import sysl.text.str_builder
+import sh.sysl.unicode.normalization.{combining_class, nfd}
+
+// The Arabic Mark Transient Reordering Algorithm (AMTRA) of UAX #53, and the property it reads,
+// Modifier_Combining_Mark, over the generated ranges of `tables.sysl`.
+//
+// Canonical order puts Arabic marks in an order that is wrong for drawing them outwards from the
+// letter: a shadda after its vowel, a hamza above after a damma. AMTRA answers the order to draw them in. The
+// result is canonically equivalent to the text and is meant for a renderer, not for storing.
+
+/** U+0651 ARABIC SHADDA's combining class, which no other character has. */
+private const Shadda: u8 = 33
+
+/** The combining class of the marks drawn below a letter. */
+private const Below: u8 = 220
+
+/** The combining class of the marks drawn above a letter. */
+private const Above: u8 = 230
+
+/** Whether `c` is one of the marks AMTRA keeps next to the letter, a hamza above or a small high seen:
+ * the property Modifier_Combining_Mark.
+ */
+is_modifier_combining_mark(c: char) -> bool = is_modifier(u32(c))
+
+private[arabic] is_modifier(cp: u32) -> bool
+    if cp < modifier_mark_ranges[0].0 then return false
+
+    for (lo, hi) in modifier_mark_ranges
+        if cp <= hi then return cp >= lo
+
+    false
+
+/** `s` with each letter's marks in the order to draw them, from the letter outwards (UAX #53): the
+ * modifier marks below, the modifier marks above, the shadda, and then the rest in canonical order.
+ *
+ * `s` may be in any normalization form or in none, and the answer is in none: its marks are out of
+ * canonical order by design, and normalizing it gives back `nfd(s)`. Marks of other scripts keep
+ * their canonical order. U+034F COMBINING GRAPHEME JOINER between two marks keeps them as they
+ * are.
+ */
+reorder_marks(s: string) -> string
+    val canonical = nfd(s)
+    var cps: Buf[u32] = buf()
+
+    for c in canonical.chars do cps.push(u32(c))
+
+    if !reorder_nfd_marks(cps.view_mut()) then return canonical
+
+    var sb = str_builder()
+
+    for cp in cps do sb.push_char(char(cp))
+
+    sb.finish()
+
+/** `reorder_marks` in place, over code points that are already in NFD; whether any mark moved. It
+ * allocates nothing, which suits a renderer that holds its text as code points.
+ *
+ * In text that isn't in NFD the marks that stand out of canonical order can end up in the wrong
+ * place.
+ */
+reorder_nfd_marks(cps: []u32) -> bool
+    var moved = false
+    var at = 0usize
+
+    while at < cps.len
+        if combining_class(cps[at]) == 0
+            at += 1
+            continue
+
+        val start = at
+
+        while at < cps.len && combining_class(cps[at]) != 0 do at += 1
+
+        if at - start > 1 && reorder_run(cps[start..<at]) then moved = true
+
+    moved
+
+/** AMTRA's step 2 over one run of marks. Each block goes to the front, so the last one moved ends up
+ * nearest the letter.
+ */
+private reorder_run(run: []u32) -> bool
+    val shadda = to_front(run, Shadda, false)
+    val above = to_front(run, Above, true)
+    val below = to_front(run, Below, true)
+
+    shadda || above || below
+
+/** Moves the run's marks of `class` to its front, or, for `modifiers`, only the modifier marks that
+ * class begins with; whether that changed anything.
+ */
+private to_front(run: []u32, class: u8, modifiers: bool) -> bool
+    var first = 0usize
+
+    while first < run.len && combining_class(run[first]) != class do first += 1
+
+    var end_of = first
+
+    while end_of < run.len && combining_class(run[end_of]) == class && (!modifiers || is_modifier(run[end_of]))
+        end_of += 1
+
+    if first == 0 || end_of == first then return false
+
+    rotate_right(run[0..<end_of], end_of - first)
+    true

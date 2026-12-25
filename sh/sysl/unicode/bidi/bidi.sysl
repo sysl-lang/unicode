@@ -1,0 +1,25 @@
+module sh.sysl.unicode.bidi
+
+import sh.sysl.unicode.names.find_name
+
+// The Bidi_Class property of UAX #9, over the generated tables of `tables.sysl`, which also declares
+// `BidiClass` itself. Nothing here allocates.
+
+impl BidiClass
+    /** The value's short name in the Unicode Character Database, `"AL"`. */
+    short_name(self) -> string = bidi_names[usize(self)].0
+
+    /** The value's long name in the Unicode Character Database, `"Arabic_Letter"`. */
+    long_name(self) -> string = bidi_names[usize(self)].1
+
+    /** The class a short or a long name stands for. Case, spaces, hyphens and underscores don't count. */
+    from_name(s: string) -> Option[BidiClass] = find_name(bidi_names, s).map(i -> BidiClass(u8(i)))
+
+/** The bidirectional class of `c`.
+ *
+ * **An unassigned code point has a class too, and it depends on the block**, so that text written
+ * with a later version's characters still runs the right way: `R` in the Hebrew block and the other
+ * right-to-left ones, `AL` in the Arabic ones, `ET` among the currency symbols, `BN` for a
+ * noncharacter or a default ignorable code point, and `L` everywhere else.
+ */
+bidi_class(c: char) -> BidiClass = BidiClass(bidi_at(u32(c)))

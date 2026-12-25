@@ -1,0 +1,73 @@
+module sh.sysl.unicode.linebreaking
+@tests
+
+import sh.sysl.unicode.names.{ucd_check, ucd_check_names, ucd_text}
+
+@test
+line_break_of_every_code_point_is_the_files()
+    val listed = ucd_check(ucd_text(embed("../../../../tests/data/ucd/LineBreak.txt")), cp -> line_break_names[usize(line_break_at(cp))])
+
+    assert_eq(listed, 358_578)
+
+    for cp in 0u32..0x10FFFF
+        if cp < 0xD800 || cp > 0xDFFF then assert(u8(line_break(char(cp))) == line_break_at(cp))
+
+@test
+line_break_names_are_the_databases()
+    ucd_check_names("lb", line_break_names, s -> LineBreak.from_name(s).map(x -> usize(x)))
+
+@test
+line_break_names_both_ways()
+    assert_eq(LineBreak.IN.short_name(), "IN")
+    assert_eq(LineBreak.IN.long_name(), "Inseparable")
+    assert_eq(LineBreak.B2.to_string(), "B2")
+    assert(LineBreak.from_name("inseparable") == Some(LineBreak.IN))
+    assert(LineBreak.from_name("Inseperable") == Some(LineBreak.IN))
+    assert(LineBreak.from_name("is") == Some(LineBreak.IS))
+    assert(LineBreak.from_name("Z") == None)
+
+@test
+line_break_by_hand()
+    assert(line_break('a') == AL)
+    assert(line_break('7') == NU)
+    assert(line_break(' ') == SP)
+    assert(line_break('\n') == LF)
+    assert(line_break('\r') == CR)
+    assert(line_break('-') == HY)
+    assert(line_break('\u{2010}') == HH)
+    assert(line_break('\u{A0}') == GL)
+    assert(line_break('\u{200B}') == ZW)
+    assert(line_break('\u{200D}') == ZWJ)
+    assert(line_break('漢') == ID)
+    assert(line_break('ぁ') == CJ)
+    assert(line_break('ก') == SA)
+    assert(line_break('א') == HL)
+    assert(line_break('한') == H3)
+    assert(line_break('가') == H2)
+    assert(line_break('\u{301}') == CM)
+    assert(line_break('\u{1F1E6}') == RI)
+    assert(line_break('$') == PR)
+    assert(line_break('%') == PO)
+    assert(line_break('(') == OP)
+    assert(line_break(')') == CP)
+
+/** `XX` for an unassigned or private-use code point, but `ID` where ideographs and pictographs are
+ * expected and `PR` among the currency symbols.
+ */
+@test
+line_break_defaults_depend_on_the_block()
+    assert(line_break('\u{378}') == XX)
+    assert(line_break('\u{E000}') == XX)
+    assert(line_break('\u{10FFFF}') == XX)
+    assert(line_break('\u{20CF}') == PR)
+    assert(line_break('\u{FAFF}') == ID)
+    assert(line_break('\u{1FAFF}') == ID)
+    assert(line_break('\u{2FFFD}') == ID)
+    assert(line_break('\u{2FFFE}') == XX)
+    assert(line_break('\u{3FFFD}') == ID)
+    assert(line_break('\u{40000}') == XX)
+    assert_eq(line_break_at(0xD800), u8(LineBreak.SG))
+
+@test
+line_break_tables_are_of_this_version()
+    assert_eq(unicode_version, "18.0.0")

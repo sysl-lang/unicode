@@ -1,0 +1,212 @@
+module sh.sysl.unicode.arabic
+@tests
+
+import sysl.buf.{Buf, buf}
+import sysl.rand.rng
+import sysl.text.str_builder
+import sh.sysl.unicode.names.{ucd_rows, ucd_text}
+import sh.sysl.unicode.normalization.{combining_class, nfc, nfd}
+
+@test
+modifier_combining_mark_of_every_code_point_is_the_files()
+    var expected = 0
+    var found = 0
+
+    for r in ucd_rows(ucd_text(embed("../../../../tests/data/ucd/PropList.txt")), false)
+        if r.value != "Modifier_Combining_Mark" then continue
+
+        for cp in r.lo..r.hi
+            expected += 1
+            assert(is_modifier_combining_mark(char(cp)), f"$cp%X")
+
+    for cp in 0u32..0x10FFFF
+        if is_modifier(cp) then found += 1
+
+    assert_eq(expected, 17)
+    assert_eq(found, 17)
+
+/** The figure of UAX #53 section 4.1, an artificial run with every step of the algorithm in it. The
+ * hamza below stays where it is, because the marks of its class don't begin with it.
+ */
+@test
+amtra_artificial_test_case()
+    val input = "\u{618}\u{619}\u{64E}\u{64F}\u{654}\u{658}\u{653}\u{654}\u{651}\u{656}\u{651}\u{65C}\u{655}\u{650}"
+
+    assert_eq(nfd(input),
+              "\u{618}\u{64E}\u{619}\u{64F}\u{650}\u{651}\u{651}\u{656}\u{65C}\u{655}\u{654}\u{658}\u{653}\u{654}")
+    assert_eq(reorder_marks(input),
+              "\u{654}\u{658}\u{651}\u{651}\u{618}\u{64E}\u{619}\u{64F}\u{650}\u{656}\u{65C}\u{655}\u{653}\u{654}")
+
+/** The examples of UAX #53 section 4.3 whose code points its figures give. */
+@test
+amtra_examples()
+    // 1: a damma over a hamza above, and a kasra under a hamza below.
+    assert_eq(reorder_marks("\u{627}\u{64F}\u{654}"), "\u{627}\u{654}\u{64F}")
+    assert_eq(reorder_marks("\u{649}\u{650}\u{655}"), "\u{649}\u{655}\u{650}")
+
+    // 2: a small high seen under a sukun, typed after it or before it.
+    assert_eq(reorder_marks("\u{635}\u{6DC}\u{652}"), "\u{635}\u{6DC}\u{652}")
+    assert_eq(reorder_marks("\u{647}\u{652}\u{6DC}"), "\u{647}\u{6DC}\u{652}")
+
+    // 3: a shadda over a small high yeh, and the kasra last.
+    assert_eq(reorder_marks("\u{640}\u{650}\u{651}\u{6E7}"), "\u{640}\u{6E7}\u{651}\u{650}")
+
+    // 4b: a damma over a small high noon.
+    assert_eq(reorder_marks("\u{6C6}\u{64F}\u{6E8}"), "\u{6C6}\u{6E8}\u{64F}")
+
+    // Without the joiner, 4a, 5, 6a and 6b: the modifier mark is nearest the letter.
+    assert_eq(reorder_marks("\u{640}\u{652}\u{6E8}"), "\u{640}\u{6E8}\u{652}")
+    assert_eq(reorder_marks("\u{627}\u{64E}\u{8CE}"), "\u{627}\u{8CE}\u{64E}")
+    assert_eq(reorder_marks("\u{629}\u{650}\u{10EF4}"), "\u{629}\u{10EF4}\u{650}")
+    assert_eq(reorder_marks("\u{645}\u{650}\u{10EF6}"), "\u{645}\u{10EF6}\u{650}")
+
+    // U+10EF9 ARABIC MARK CROWN, on its own and over a hamza.
+    assert_eq(reorder_marks("\u{648}\u{10EF9}\u{64E}"), "\u{648}\u{10EF9}\u{64E}")
+    assert_eq(reorder_marks("\u{627}\u{654}\u{10EF9}\u{64E}"), "\u{627}\u{654}\u{10EF9}\u{64E}")
+
+/** U+034F between two marks keeps the later one outside, in each of the section's examples of it. */
+@test
+amtra_examples_with_the_grapheme_joiner()
+    for s in ["\u{627}\u{64F}\u{34F}\u{654}", "\u{649}\u{650}\u{34F}\u{655}", "\u{647}\u{652}\u{34F}\u{6DC}",
+              "\u{640}\u{652}\u{34F}\u{6E8}", "\u{6C6}\u{64F}\u{34F}\u{6E8}", "\u{627}\u{64E}\u{34F}\u{8CE}",
+              "\u{629}\u{650}\u{34F}\u{10EF4}", "\u{645}\u{650}\u{34F}\u{10EF6}"]
+        assert_eq(reorder_marks(s), s)
+
+/** The section shows <kasra, shadda, CGJ, small high yeh> as unchanged. The joiner does hold the yeh
+ * outside, but the specification's step 2a still moves the shadda before the kasra, as it does in
+ * the same example without the joiner, and the specification is what this follows.
+ */
+@test
+amtra_moves_a_shadda_before_the_joiner()
+    assert_eq(reorder_marks("\u{640}\u{650}\u{651}\u{34F}\u{6E7}"), "\u{640}\u{651}\u{650}\u{34F}\u{6E7}")
+
+/** Below before above before shadda, whatever order they are typed in. */
+@test
+amtra_puts_modifiers_below_first()
+    for s in ["\u{628}\u{64E}\u{651}\u{654}\u{655}", "\u{628}\u{655}\u{654}\u{651}\u{64E}",
+              "\u{628}\u{654}\u{64E}\u{655}\u{651}"]
+        assert_eq(reorder_marks(s), "\u{628}\u{655}\u{654}\u{651}\u{64E}")
+
+/** Any normalization form of the text gives the same answer: a composed letter is taken apart. */
+@test
+amtra_takes_any_normalization_form()
+    val s = "\u{64A}\u{64F}\u{654}\u{651}"
+
+    assert_eq(nfc(s), "\u{626}\u{64F}\u{651}")
+    assert_eq(reorder_marks(nfc(s)), reorder_marks(s))
+    assert_eq(reorder_marks("\u{626}\u{64F}"), "\u{64A}\u{654}\u{64F}")
+
+@test
+amtra_leaves_other_text_alone()
+    for s in ["", "a", "plain text", "e\u{301}", "\u{5D0}\u{5B8}\u{5BC}", "\u{628}\u{64E}", "\u{651}", "\u{628}\u{64E}\u{653}"]
+        assert_eq(reorder_marks(s), nfd(s))
+
+    assert_eq(reorder_marks("\u{E9}"), "e\u{301}")
+
+@test
+amtra_in_place_says_whether_it_moved_anything()
+    var cps = [0x627u32, 0x64F, 0x654, 0x628, 0x64E]
+    val want = [0x627u32, 0x654, 0x64F, 0x628, 0x64E]
+
+    assert(reorder_nfd_marks(cps[..]))
+    assert(cps == want)
+    assert(!reorder_nfd_marks([0x628u32, 0x64E, 0x653]))
+    assert(!reorder_nfd_marks([]))
+
+    // A run with no letter before it, and one at the end of the text.
+    var lone = [0x64Fu32, 0x654]
+
+    assert(reorder_nfd_marks(lone[..]))
+    assert(lone == [0x654u32, 0x64F])
+
+/** UAX #53's order written the other way round: each run built from its parts rather than moved. */
+private model(s: string) -> string
+    val out: Buf[u32] = buf()
+    val run: Buf[u32] = buf()
+
+    for c in nfd(s).chars
+        if combining_class(u32(c)) == 0
+            model_run(run, out)
+            out.push(u32(c))
+        else
+            run.push(u32(c))
+
+    model_run(run, out)
+
+    var sb = str_builder()
+
+    for cp in out do sb.push_char(char(cp))
+
+    sb.finish()
+
+private model_run(run: Buf[u32], out: Buf[u32])
+    val below: Buf[u32] = buf()
+    val above: Buf[u32] = buf()
+    val shadda: Buf[u32] = buf()
+    val rest: Buf[u32] = buf()
+    var below_open = true
+    var above_open = true
+
+    for cp in run
+        val class = combining_class(cp)
+        val modifier = is_modifier_combining_mark(char(cp))
+
+        if class == 220 && !modifier then below_open = false
+        if class == 230 && !modifier then above_open = false
+
+        if cp == 0x651 then shadda.push(cp)
+        elif class == 220 && below_open then below.push(cp)
+        elif class == 230 && above_open then above.push(cp)
+        else rest.push(cp)
+
+    for part in [below, above, shadda, rest]
+        for cp in part do out.push(cp)
+
+    run.clear()
+
+/** Random runs of Arabic marks with letters, joiners and other scripts' marks among them: the model's
+ * order, and text that is canonically equivalent to what went in.
+ */
+@test
+amtra_random_text_matches_the_model()
+    val alphabet = [0x627u32, 0x628, 0x64A, 0x626, 0x34F, 0x64B, 0x64E, 0x64F, 0x650, 0x651, 0x651, 0x652, 0x653, 0x654,
+                    0x654, 0x655, 0x655, 0x656, 0x658, 0x65C, 0x670, 0x6DC, 0x6E3, 0x6E4, 0x6E7, 0x6E8, 0x8CE, 0x8CF,
+                    0x8D3, 0x8F3, 0x8D9, 0x10EF4, 0x10EF9, 0x10EFC, 0x301, 0x323, 0x5B8, 0x5BC, 0x61]
+    var r = rng(53, 1)
+    var changed = 0
+
+    for _ in 0..<20_000
+        var sb = str_builder()
+
+        for _ in 0..<r.below(14) do sb.push_char(char(alphabet[usize(r.below(alphabet.len))]))
+
+        val s = sb.finish()
+        val got = reorder_marks(s)
+
+        assert_eq(got, model(s))
+        assert_eq(nfd(got), nfd(s))
+
+        if got != nfd(s) then changed += 1
+
+    assert(changed > 5000)
+
+/** A run far longer than any text has is still one pass. */
+@test
+amtra_long_run()
+    var sb = str_builder()
+
+    sb.push("\u{628}")
+
+    for _ in 0..<50_000 do sb.push("\u{64E}")
+    for _ in 0..<50_000 do sb.push("\u{654}")
+
+    val got = reorder_marks(sb.finish())
+
+    assert(got.starts_with("\u{628}\u{654}\u{654}"))
+    assert(got.ends_with("\u{654}\u{64E}\u{64E}") == false)
+    assert(got.ends_with("\u{64E}"))
+    assert_eq(got.len, 2 + 200_000)
+
+@test
+arabic_tables_are_of_this_version()
+    assert_eq(unicode_version, "18.0.0")

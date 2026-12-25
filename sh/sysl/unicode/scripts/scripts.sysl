@@ -1,0 +1,54 @@
+module sh.sysl.unicode.scripts
+
+import sh.sysl.unicode.names.{find_name, same_name}
+
+// The Script and Script_Extensions properties of UAX #24, over the generated tables of
+// `tables.sysl`, which also declares `Script` itself. Nothing here allocates.
+
+impl Script
+    /** The ISO 15924 code, `"Latn"`: the value's short name in the Unicode Character Database. */
+    short_name(self) -> string = script_names[usize(self)].0
+
+    /** The value's long name in the Unicode Character Database, `"Latin"` or `"Old_Italic"`. */
+    long_name(self) -> string = script_names[usize(self)].1
+
+    /** The script a short or a long name stands for, or one of the older codes `Qaac` (Coptic) and
+     * `Qaai` (Inherited). Case, spaces, hyphens and underscores don't count.
+     */
+    from_name(s: string) -> Option[Script]
+        for (alias, script) in script_more_names
+            if same_name(alias, s) then return Some(script)
+
+        find_name(script_names, s).map(i -> Script(u8(i)))
+
+/** The script `c` belongs to. A character used with many scripts is `Zyyy` (Common), a mark that takes
+ * the script of its base is `Zinh` (Inherited), and an unassigned or private-use code point is `Zzzz`
+ * (Unknown).
+ */
+script(c: char) -> Script = Script(script_at(u32(c)))
+
+/** Every script `c` is used with, its Script_Extensions: `Beng`, `Deva` and more for the danda U+0964,
+ * whose `script` is only `Zyyy`. It is never empty. A character the database lists no set for has
+ * the one script `script` answers.
+ *
+ * The slice is a view of the module's own table, so asking allocates nothing.
+ */
+script_extensions(c: char) -> []const Script
+    val set = usize(script_set_at(u32(c)))
+
+    if set == 0
+        val own = usize(script(c))
+
+        return script_sets[own..<own + 1]
+
+    script_sets[usize(script_set_starts[set - 1])..<usize(script_set_starts[set])]
+
+/** Whether `c` is used with `s`: whether `s` is one of its `script_extensions`. That is the test for
+ * splitting text into runs of one script, and it is `false` for a character that is only `Zyyy` or
+ * `Zinh`, unless `s` is that value.
+ */
+has_script(c: char, s: Script) -> bool
+    for x in script_extensions(c)
+        if x == s then return true
+
+    false

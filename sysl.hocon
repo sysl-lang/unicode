@@ -1,20 +1,30 @@
-// Unicode algorithms and data in pure sysl: normalization (UAX #15) and the collation tables of
-// the Unicode Collation Algorithm (UTS #10).
+// Unicode algorithms and data in pure sysl: normalization (UAX #15), the Unicode Collation Algorithm
+// (UTS #10), character properties, and Arabic mark reordering (UAX #53).
 //
 // This is the block a consumer writes to reach it:
 //
 //     dependencies {
-//       unicode { git = "github.com/sysl-lang/unicode", version = "0.1.0" }
+//       unicode { git = "github.com/sysl-lang/unicode", version = "0.2.0" }
 //     }
 //
-// The coordinate names the package, `unicode`; the modules a program imports are
-// `sh.sysl.unicode.normalization` and `sh.sysl.unicode.collation`.
+// The coordinate names the package, `unicode`; the modules a program imports, under
+// `sh.sysl.unicode`, are
+//
+//     normalization   NFC, NFD, NFKC and NFKD
+//     collation       the UCA over the DUCET and the CLDR root, and CLDR's tailorings
+//     scripts         Script and Script_Extensions
+//     bidi            Bidi_Class
+//     linebreaking    Line_Break
+//     indic           Indic_Syllabic_Category and Indic_Positional_Category
+//     properties      the binary properties of PropList.txt and DerivedCoreProperties.txt
+//     arabic          Modifier_Combining_Mark, and the mark reordering that reads it
 
 package {
   name    = "unicode"
-  version = "0.1.0"
+  version = "0.2.0"
 
-  // The compiler it was written and tested against.
+  // The oldest compiler it is tested with. The property modules were written with 0.23.3 and use
+  // nothing newer than this.
   sysl = "0.20.0"
 }
 

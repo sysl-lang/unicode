@@ -1,0 +1,139 @@
+module sh.sysl.unicode.names
+@tests
+
+import sysl.buf.{Buf, buf, buf_filled}
+import sysl.text.{from_utf8, parse_int_base, replace_all, to_lower, to_upper}
+
+// What the property modules' tests share: a reader of the vendored UCD files, written apart from the
+// generator's, and the check of a whole property against its file.
+
+/** One data line, or one `@missing` line: a range of code points and the value after it. */
+private[unicode] struct UcdRow
+    lo: u32
+    hi: u32
+    value: string
+
+private ucd_hex(s: string) -> u32 = u32(parse_int_base(s, 16).unwrap())
+
+/** A file's data lines, or its `@missing` lines, which start with a `#` and are comments to anything
+ * that doesn't look for them.
+ */
+private[unicode] ucd_rows(text: string, missing: bool) -> Buf[UcdRow]
+    val out: Buf[UcdRow] = buf()
+
+    for line in text.lines()
+        var body = line
+
+        if line.starts_with("# @missing: ")
+            if !missing then continue
+
+            body = line[12..<line.len]
+        else
+            if missing then continue
+
+            line.index_of("#") match
+                Some(k) -> body = line[0..<k]
+                None -> ()
+
+        body.index_of(";") match
+            None -> assert_eq(body.trim().len, 0, line)
+            Some(k) ->
+                val range = body[0..<k].trim()
+                val value = body[k + 1..<body.len].trim()
+
+                range.index_of("..") match
+                    Some(d) -> out.push(UcdRow(ucd_hex(range[0..<d]), ucd_hex(range[d + 2..<range.len]), value))
+                    None -> out.push(UcdRow(ucd_hex(range), ucd_hex(range), value))
+
+    out
+
+private[unicode] ucd_text(b: []const u8) -> string = from_utf8(b).unwrap()
+
+/** `names_of`, a code point's short and long value names, against `text` for every code point from 0 to
+ * 10FFFF: the file's value where it lists one, and the last `@missing` line's over it where it
+ * doesn't. Answers how many code points the file lists.
+ */
+private[unicode] ucd_check(text: string, names_of: u32 -> (string, string)) -> int
+    val listed = buf_filled(0x110000, false)
+    var count = 0
+
+    for r in ucd_rows(text, false)
+        for cp in r.lo..r.hi
+            val (short, long) = names_of(cp)
+
+            assert(!listed[usize(cp)], f"$cp%X is listed twice")
+            assert(r.value == short || r.value == long, f"$cp%X is ${r.value}, not $long")
+            listed[usize(cp)] = true
+            count += 1
+
+    val defaults = ucd_rows(text, true)
+
+    assert(defaults.len() > 0)
+
+    for cp in 0u32..0x10FFFF
+        if listed[usize(cp)] then continue
+
+        var want = ""
+
+        for d in defaults
+            if d.lo <= cp && cp <= d.hi then want = d.value
+
+        val (short, long) = names_of(cp)
+
+        assert(want == short || want == long, f"$cp%X is $want by default, not $long")
+
+    count
+
+/** `PropertyValueAliases.txt`'s lines for `property` against a module's `names`: the same values, each
+ * with its short and long name, none missing and none more. `named` is the module's `from_name`,
+ * as a place in `names`; it has to read every name the file has, in any case and with other
+ * separators.
+ */
+private[unicode] ucd_check_names(property: string, names: []const (string, string),
+                                 named: string -> Option[usize])
+    var count = 0usize
+
+    for line in ucd_text(embed("../../../../tests/data/ucd/PropertyValueAliases.txt")).lines()
+        val f = line.split(";")
+
+        if line.starts_with("#") || f.len < 3 || f[0].trim() != property then continue
+
+        val short = f[1].trim()
+        val long = f[2].trim()
+        val at = named(short).unwrap()
+
+        assert_eq(names[at].0, short)
+        assert_eq(names[at].1, long)
+
+        for i in 1..<f.len
+            val name = f[i].trim()
+
+            assert(named(name) == Some(at), name)
+            assert(named(replace_all(name, "_", "- ")) == Some(at), name)
+            assert(named(to_upper(name)) == Some(at), name)
+            assert(named(to_lower(name)) == Some(at), name)
+
+        count += 1
+
+    assert_eq(count, names.len)
+    assert(named("") == None)
+    assert(named("nonesuch") == None)
+
+@test
+names_match_loosely()
+    assert(same_name("Old_Italic", "old italic"))
+    assert(same_name("Old_Italic", "OLD-ITALIC"))
+    assert(same_name("Old_Italic", "_olditalic_"))
+    assert(same_name("", "_"))
+    assert(!same_name("Old_Italic", "Old_Itali"))
+    assert(!same_name("Old_Itali", "Old_Italic"))
+    assert(!same_name("Old_Italic", "Olf_Italic"))
+    assert(!same_name("Is", "s"))
+
+@test
+names_are_found_by_either_column()
+    val names = [("a", "alpha"), ("b", "beta")]
+
+    assert(find_name(names, "B") == Some(1))
+    assert(find_name(names, "ALPHA") == Some(0))
+    assert(find_name(names, "gamma") == None)
