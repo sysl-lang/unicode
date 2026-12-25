@@ -1,12 +1,15 @@
 module sh.sysl.unicode.collation
 @tests
 
+import sysl.buf.{Buf, buf}
+import sysl.slices.sort_by
 import sysl.text.split
 import sh.sysl.unicode.collation.cldr.*
 import sh.sysl.unicode.collation.indexchars.*
 
 // Index headings: the labels and groups of a language per script, the kinds of text with no heading,
-// what an index does with contractions and digraphs, and every CLDR locale's labels.
+// what an index does with contractions and digraphs, what each option a caller sets does to it, and
+// every CLDR locale's labels.
 
 private index(tag: string) -> AlphabeticIndex = alphabetic_index(tag).unwrap()
 
@@ -32,13 +35,14 @@ private labels_are(tag: string, want: string) -> bool
     same
 
 /** Whether each text stands under the group beside it, as `named` writes it. */
-private stands(tag: string, pairs: []const (string, string)) -> bool
-    val ix = index(tag)
+private stands(tag: string, pairs: []const (string, string)) -> bool = stands_in(index(tag), pairs)
+
+private stands_in(ix: AlphabeticIndex, pairs: []const (string, string)) -> bool
     var all = true
     for (text, want) in pairs
         val got = named(ix.group(text))
         if got != want
-            println("under", tag, text, "stands under", got, "and not", want)
+            println(text, "stands under", got, "and not", want)
             all = false
     all
 
@@ -254,6 +258,305 @@ khmer_independent_vowels_have_headings()
     // ឪ sorts as ឩ and វ, so its texts lie within ឩ's; what comes after both is ឧ's again.
     assert(stands("km", [("ឧ", "ឧ"), ("ឩ", "ឩ"), ("ឩzz", "ឩ"), ("ឩក", "ឩ"), ("ឪ", "ឪ"), ("ឪក", "ឪ"), ("ឩវ", "ឪ"), ("ឩស", "ឩ"),
         ("ឯ", "ឯ"), ("កា", "ក")]))
+
+// ---------------------------------------------------------------- options
+
+private index_with(tag: string, o: LocaleOptions) -> AlphabeticIndex = alphabetic_index_with(tag, o).unwrap()
+
+private same_labels(a: AlphabeticIndex, b: AlphabeticIndex) -> bool = str_join(a.labels()) == str_join(b.labels())
+
+/** A name and the options under it. */
+private struct Case
+    name: string
+    options: LocaleOptions
+
+/** Each option at each of its values, and some together. */
+private option_cases() -> Buf[Case]
+    val out = buf[Case]()
+    var o = locale_options()
+    out.push(Case("none", o))
+    for a in [NonIgnorable, Blanked, Shifted, ShiftTrimmed]
+        for m in [MaxVariable.Default, MaxVariable.Space, MaxVariable.Punct, MaxVariable.Symbol, MaxVariable.Currency]
+            o = locale_options()
+            o.alternate = Some(a)
+            o.max_variable = Some(m)
+            out.push(Case("alternate and max_variable", o))
+    for on in [false, true]
+        o = locale_options()
+        o.numeric = Some(on)
+        out.push(Case("numeric", o))
+        o = locale_options()
+        o.backwards_secondary = Some(on)
+        out.push(Case("backwards_secondary", o))
+        for s in 1u8..Identical
+            o = locale_options()
+            o.case_level = Some(on)
+            o.strength = Some(s)
+            out.push(Case("case_level and strength", o))
+    for c in [Off, Upper, Lower]
+        o = locale_options()
+        o.case_first = Some(c)
+        out.push(Case("case_first", o))
+    o = locale_options()
+    o.reorder = Some(no_reordering())
+    out.push(Case("no_reordering", o))
+    for codes in ["default", "Latn digit", "Cyrl symbol Latn", "others Latn", "digit Hani Kana", "Grek others Cyrl space"]
+        o.reorder = Some(reordering(split(codes, " ")).unwrap())
+        out.push(Case(codes, o))
+    out.push(Case("all", every_option()))
+    out
+
+/** Options that all differ from root's. */
+private every_option() -> LocaleOptions =
+    LocaleOptions(Some(4), Some(Shifted), Some(true), Some(true), Some(Upper), Some(true), Some(MaxVariable.Currency),
+        Some(reordering(["Latn", "digit", "others"]).unwrap()))
+
+/** Whether, with `texts` sorted by the index's collation, those of each heading stand together and
+ * the headings come in the order of `labels`; at least `least` headings must be met.
+ */
+private together(ix: AlphabeticIndex, texts: []const string, least: int) -> bool
+    var sorted = buf[string]()
+    for t in texts do sorted.push(t)
+    sort_by(sorted.view_mut(), (a, b) -> ix.collation.compare(a, b) < 0)
+
+    var at = -1
+    var met = 0
+    for t in sorted
+        val name = named(ix.group(t))
+        if name[0] == u8('-') then continue
+        var k = 0
+        while ix.labels()[usize(k)] != name do k += 1
+        if k < at
+            println(t, "is under", name, "and sorts after a text under", ix.labels()[usize(at)])
+            return false
+        if k > at then met += 1
+        at = k
+    if met < least then println("only", met, "headings met")
+    met >= least
+
+@test
+the_headings_follow_a_collation_that_ignores_punctuation()
+    var o = locale_options()
+    o.alternate = Some(Shifted)
+    val ix = index_with("en", o)
+    assert_eq(ix.collation.compare("(abacus)", "aardvark"), 1)
+    assert_eq(ix.collation.compare("(abacus)", "abbey"), -1)
+    assert(stands_in(ix, [("(abacus)", "A"), ("abbey", "A"), ("\u{201C}Zoo\u{201D}", "Z"), (" (b", "B"), ("(1984)", "-digit"), ("(\u{430})", "-other"),
+        ("...", "-symbol"), ("$5", "-symbol")]))
+    // Without the option it is a symbol, before every letter.
+    assert_eq(index("en").collation.compare("(abacus)", "aardvark"), -1)
+    assert(stands("en", [("(abacus)", "-symbol")]))
+    for a in [Blanked, ShiftTrimmed]
+        o.alternate = Some(a)
+        assert(stands_in(index_with("en", o), [("(abacus)", "A"), ("...", "-symbol")]))
+    // It is taken back from a tag's keyword, and from Thai, whose own collation has it.
+    o.alternate = Some(NonIgnorable)
+    assert(stands_in(index_with("en-u-ka-shifted", o), [("(abacus)", "-symbol")]))
+    assert(stands("th", [("(ก)", "ก")]))
+    assert(stands_in(index_with("th", o), [("(ก)", "-symbol")]))
+
+@test
+max_variable_says_what_is_passed_over()
+    var o = locale_options()
+    o.max_variable = Some(MaxVariable.Currency)
+    // Nothing is, while punctuation has its weight.
+    assert(stands_in(index_with("en", o), [("$a", "-symbol"), ("(a", "-symbol")]))
+    o.alternate = Some(Shifted)
+    assert(stands_in(index_with("en", o), [("$a", "A"), ("$5", "-digit"), ("\u{A9}a", "A"), ("(a", "A"), (" a", "A"), ("$", "-symbol")]))
+    o.max_variable = Some(MaxVariable.Symbol)
+    assert(stands_in(index_with("en", o), [("$a", "-symbol"), ("\u{A9}a", "A"), ("(a", "A")]))
+    o.max_variable = Some(MaxVariable.Space)
+    assert(stands_in(index_with("en", o), [("\u{A9}a", "-symbol"), ("(a", "-symbol"), (" a", "A")]))
+
+@test
+the_merge_separator_is_never_passed_over()
+    // U+FFFE sorts below all else, under `Shifted` no less.
+    var o = locale_options()
+    o.alternate = Some(Shifted)
+    val ix = index_with("en", o)
+    assert_eq(ix.collation.compare("\u{FFFE}a", "0"), -1)
+    assert(stands_in(ix, [("\u{FFFE}a", "-symbol")]))
+
+@test
+numbers_are_digits_under_numeric()
+    var o = locale_options()
+    o.numeric = Some(true)
+    for tag in ["en", "ar", "zh", "ja", "hu"]
+        val ix = index_with(tag, o)
+        assert(same_labels(ix, index(tag)))
+        assert_eq(ix.collation.compare("9", "10"), -1)
+        assert_eq(ix.collation.compare("1984", ix.labels()[0]), -1)
+        // The digits of every script, first and last, with others after them and with a mark before.
+        for k in 0..<ccol_digit_lo.len
+            for cp in [ccol_digit_lo[k], ccol_digit_hi[k]]
+                val cps = buf[u32]()
+                cps.push(cp)
+                val s = to_string(cps)
+                assert(stands_in(ix, [(s, "-digit"), (s + "23a", "-digit"), ("\u{301}" + s, "-digit"), ("00" + s, "-digit")]))
+    assert(stands_in(index_with("en", o), [("a10", "A"), ("b9", "B")]))
+    o.alternate = Some(Shifted)
+    o.max_variable = Some(MaxVariable.Currency)
+    assert(stands_in(index_with("en", o), [("$10", "-digit"), ("(9)", "-digit")]))
+
+@test
+the_strength_and_the_case_level_change_no_heading()
+    for level in [false, true]
+        for s in 1u8..Identical
+            var o = locale_options()
+            o.strength = Some(s)
+            o.case_level = Some(level)
+            val ix = index_with("en", o)
+            assert(same_labels(ix, index("en")))
+            assert(stands_in(ix, [("a", "A"), ("A", "A"), ("\u{E0}", "A"), ("\u{C1}", "A"), ("b", "B"), ("z", "Z")]))
+            assert_eq(ix.collation.compare("a", "\u{C1}") == 0, s == 1 && !level)
+    assert(stands("en-u-kc", [("a", "A"), ("b", "B")]))
+    assert(stands("en-u-kc-ks-level1", [("a", "A"), ("b", "B")]))
+
+@test
+case_first_and_backwards_secondary_only_sort()
+    var o = locale_options()
+    o.case_first = Some(Upper)
+    o.backwards_secondary = Some(true)
+    val ix = index_with("en", o)
+    assert_eq(ix.collation.compare("A", "a"), -1)
+    assert_eq(ix.collation.compare("cot\u{E9}", "c\u{F4}te"), 1)
+    assert(same_labels(ix, index("en")))
+    assert(stands_in(ix, [("a", "A"), ("A", "A"), ("cot\u{E9}", "C"), ("c\u{F4}te", "C")]))
+
+@test
+what_a_reordering_puts_after_a_script_is_not_under_its_last_letter()
+    var o = locale_options()
+    o.reorder = Some(reordering(["Latn", "digit", "symbol", "Cyrl"]).unwrap())
+    val en = index_with("en", o)
+    assert_eq(en.collation.compare("zebra", "1984"), -1)
+    assert_eq(en.collation.compare("1984", "\u{A9}"), -1)
+    assert(stands_in(en, [("zebra", "Z"), ("1984", "-digit"), ("\u{A9}", "-symbol"), ("\u{430}", "-other"), ("(a)", "-symbol")]))
+    assert(stands("en-u-kr-latn-digit", [("zebra", "Z"), ("1984", "-digit")]))
+    val ru = index_with("ru", o)
+    assert(same_labels(ru, index("ru")))
+    assert(stands_in(ru, [("\u{430}", "А"), ("1984", "-digit"), ("zebra", "-other")]))
+
+@test
+a_script_put_after_all_others_keeps_its_headings()
+    var o = locale_options()
+    o.reorder = Some(reordering(["others", "Latn"]).unwrap())
+    val ix = index_with("en", o)
+    // After the unassigned code points too; U+FFFF is above it still.
+    assert_eq(ix.collation.compare("a", "\u{E0080}"), 1)
+    assert(same_labels(ix, index("en")))
+    assert(stands_in(ix, [("a", "A"), ("zebra", "Z"), ("\u{E0080}", "-other"), ("\u{4E2D}", "-other"), ("\u{FFFF}", "-other"), ("1", "-digit")]))
+
+@test
+an_index_for_an_irregular_tag_takes_options()
+    var o = locale_options()
+    o.numeric = Some(true)
+    o.alternate = Some(Shifted)
+    val ix = index_with("no-bok", o)
+    assert(same_labels(ix, index("nb")))
+    assert_eq(ix.collation.compare("a9", "a10"), -1)
+    assert(stands_in(ix, [("(\u{C6}rlig)", "\u{C6}"), ("\u{D8}re", "\u{D8}"), ("Aarhus", "\u{C5}"), ("Adam", "A")]))
+
+@test
+an_index_refuses_what_collator_with_refuses()
+    for bad in [0u8, 6, 255]
+        var o = locale_options()
+        o.strength = Some(bad)
+        for tag in ["en-US", "en--US", ""]
+            val want = collator_with(tag, o).err().unwrap()
+            val got = alphabetic_index_with(tag, o).err().unwrap()
+            assert_eq(got.reason, want.reason)
+            assert_eq(got.offset, want.offset)
+        assert_eq(alphabetic_index_with("en-US", o).err().unwrap().reason, BadOption)
+
+@test
+an_indexs_collation_is_the_one_collator_with_builds()
+    val texts = ["a", "A", "\u{E5}", "z", "\u{4E2D}", "-", "a-b", "$1", "10", "9", "\u{430}"]
+    for tag in ["en", "da", "no-bok"]
+        for c in option_cases()
+            val want = collator_with(tag, c.options).unwrap()
+            val got = index_with(tag, c.options).collation
+            for t in texts do assert(got.sort_key(t) == want.sort_key(t))
+    for tag in ["en", "da", "zh", "no-bok"]
+        val plain = index(tag)
+        val same = index_with(tag, locale_options())
+        assert(same_labels(plain, same))
+        for t in texts
+            assert(plain.collation.sort_key(t) == same.collation.sort_key(t))
+            assert_eq(named(plain.group(t)), named(same.group(t)))
+
+/** Texts sorted by any option among those of the languages below: other scripts, punctuation, numbers. */
+private val common = ["", " ", "(", "...", "1", "10", "9", "(1984)", "$5", "$", "\u{A9}", "\u{663}", "a", "A", "(a", "$a", "a-b", "ab", "\u{E0}",
+    "\u{C1}", "z", "Z", "(z)", "zz", "zz9", "zz10", "\u{3B1}", "\u{430}", "\u{42F}", "(\u{44F})", "\u{3042}", "\u{4E00}", "\u{E0080}", "\u{FFFE}b", "\u{FFFF}"]
+
+/** Whether the texts of each heading of `tag` stand together under every option. */
+private always_together(tag: string, own: []const string, shared: []const string, least: int) -> bool
+    val texts = buf[string]()
+    for t in shared do texts.push(t)
+    for t in own
+        texts.push(t)
+        texts.push("(" + t + ")")
+        texts.push("$" + t)
+        texts.push("9" + t)
+        texts.push(t + "10")
+    var all = true
+    val plain = index(tag)
+    for c in option_cases()
+        val ix = index_with(tag, c.options)
+        if !same_labels(ix, plain) || !together(ix, texts.view(), least)
+            println("for", tag, "under", c.name)
+            all = false
+    all
+
+@test
+the_texts_of_a_heading_stand_together_under_every_option()
+    assert(always_together("en", ["Apple", "apple", "\u{C5}land", "Aarhus", "cot\u{E9}", "c\u{F4}te", "C\u{D4}TE", "b", "B", "\u{D1}and\u{FA}"], common, 5))
+    assert(always_together("sv", ["\u{C5}land", "\u{E5}", "\u{C4}pple", "\u{E4}", "\u{D6}l", "\u{F6}", "Adam", "Zorn"], common, 5))
+    assert(always_together("da", ["Aarhus", "aabenraa", "\u{C5}rhus", "Abel", "\u{D8}re", "\u{F8}l", "\u{C6}ble", "Zoo"], common, 5))
+    assert(always_together("ja", ["あめ", "アメ", "ｱﾒ", "おに", "がっこう", "ガス", "か", "ぱん", "は", "ん", "日本", "Tokyo"], common, 4))
+    assert(always_together("ru", ["Анна", "ёлка", "Ель", "ель", "йод", "Иван", "ъ", "щи", "ь", "ы", "яма"], common, 7))
+    assert(always_together("hu", ["cukor", "csak", "Csaba", "CS", "cz", "dzsem", "dz\u{E9}ta", "d\u{E9}l", "sz\u{F3}", "s\u{F3}", "sty", "\u{151}r", "\u{F6}r", "or", "zs\u{ED}r"],
+        common, 11))
+
+@test
+a_pinyin_heading_is_two_runs_han_and_latin()
+    val han = ["北京", "(八", "中国", "$啊", "上海", "一", "9", "1984"]
+    val latin = ["Beijing", "bb", "(Zhongguo)", "Shanghai", "\u{C1}", "a", "z10", "z9", "$b", "1984"]
+    // Each by itself keeps to the order of the headings.
+    for c in option_cases()
+        val ix = index_with("zh", c.options)
+        assert(together(ix, han, 3))
+        assert(together(ix, latin, 3))
+    // Together they don't: Han comes first, and last without the locale's script order.
+    val c = index("zh").collation
+    assert(c.compare("北京", "中国") < 0 && c.compare("中国", "Beijing") < 0)
+    var o = locale_options()
+    o.reorder = Some(no_reordering())
+    val ix = index_with("zh", o)
+    assert(ix.collation.compare("Beijing", "Zhongguo") < 0 && ix.collation.compare("Zhongguo", "北京") < 0)
+    assert(stands_in(ix, [("北京", "B"), ("Beijing", "B"), ("中国", "Z"), ("Zhongguo", "Z")]))
+    // The other Chinese indexes have one script's headings.
+    for tag in ["zh-Hant", "zh-u-co-zhuyin"]
+        for options in [locale_options(), every_option(), o]
+            val one = index_with(tag, options)
+            assert(together(one, han, 3) && together(one, common[..], 1))
+
+@test
+a_heading_goes_on_after_a_label_that_is_no_letter()
+    for c in option_cases()
+        val ix = index_with("mt", c.options)
+        assert(ix.collation.compare("idea", "ieqaf") < 0 && ix.collation.compare("ieqaf", "izda") < 0)
+        assert(stands_in(ix, [("idea", "I"), ("ieqaf", "IE"), ("izda", "I"), ("jum", "J")]))
+    assert(stands("sma-NO", [("Adam", "A"), ("\u{C6}", "\u{C6}"), ("Az", "A")]))
+    assert(stands("cu", [("Ѿ", "Ѿ"), ("Оа", "О")]))
+
+@test
+no_option_changes_the_labels_of_a_locale()
+    val all = every_option()
+    for id in lidx_locale
+        val ix = index_with(id, all)
+        assert(same_labels(ix, index(id)))
+        if ix.labels()[0] == "1劃" then continue
+        for l in ix.labels() do assert(stands_in(ix, [(l, l), ("($" + l, l)]))
 
 // ---------------------------------------------------------------- every locale
 

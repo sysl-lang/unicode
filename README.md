@@ -30,7 +30,7 @@ Unicode, Inc.*
 
 ```
 dependencies {
-  unicode { git = "github.com/sysl-lang/unicode", version = "0.3.0" }
+  unicode { git = "github.com/sysl-lang/unicode", version = "0.3.1" }
 }
 ```
 
@@ -289,8 +289,9 @@ Per-locale collation (UTS #35 Part 5, CLDR's tailorings), in the same module:
 | `collator_with(tag, options) -> Result[Collation, LocaleError]` | the same with options set by the caller |
 | `LocaleOptions`, `locale_options()` | an `Option` for each field of `CollationOptions` but the root; `locale_options()` sets none, so a caller changes the ones wanted |
 | `collator_source(tag) -> Result[string, LocaleError]` | which CLDR collation `collator(tag)` uses, as `locale/type` (`de/phonebook`, `zh/stroke`, `root/standard`) |
-| `LocaleError{reason, offset}` | `reason` is `LocaleReason.{Malformed, BadKeywordValue, BadRules, BadOption}`; `offset` is the byte offset of the subtag at fault (`BadRules` cannot happen with the shipped data: every tailoring builds, which a test checks). `BadOption` is a strength given to `collator_with` that is not 1 to 5, at the tag's length |
+| `LocaleError{reason, offset}` | `reason` is `LocaleReason.{Malformed, BadKeywordValue, BadRules, BadOption}`; `offset` is the byte offset of the subtag at fault (`BadRules` cannot happen with the shipped data: every tailoring builds, which a test checks). `BadOption` is a strength given to `collator_with` or `alphabetic_index_with` that is not 1 to 5, at the tag's length |
 | `alphabetic_index(tag) -> Result[AlphabeticIndex, LocaleError]` | the index of a locale: its headings and what stands under each |
+| `alphabetic_index_with(tag, options) -> Result[AlphabeticIndex, LocaleError]` | the same over `collator_with(tag, options)` |
 | `AlphabeticIndex` | `labels()`, the headings in order; `group(s) -> IndexGroup`, where a text stands; the field `collation`, the order to sort the entries in |
 | `index_labels(tag)`, `index_group(tag, s)` | the same for one call; each builds the index, so more than one text wants `alphabetic_index` |
 | `cldr_collation_version` (`sh.sysl.unicode.collation.locales`), `cldr_index_version` (`sh.sysl.unicode.collation.indexchars`) | `"49"` |
@@ -330,13 +331,47 @@ by the 214 radicals. This package builds on CLDR's full Han tailorings, where IC
 ones (`alt="short"`): so it has 53 stroke headings, up to `84劃`, where ICU has 37, and some rare
 characters stand under their pinyin letter or bopomofo here and at the end of the index in ICU.
 
+`alphabetic_index_with` takes the options of `collator_with`, so that the groups follow the order the
+entries are sorted in. With `alternate` set to `Shifted`, `(abacus)` sorts among the A words and stands under A:
+
+```sysl
+var o = locale_options()
+o.alternate = Some(Shifted)
+val index = alphabetic_index_with("en", o).unwrap()
+index.group("(abacus)")       // Letter("A"); Symbol in alphabetic_index("en")
+```
+
+An option changes a group only by what it does to the primary weights. A tag's keywords do the same.
+
+| option | in the index |
+|---|---|
+| `alternate` | any value but `NonIgnorable` passes over the variable characters: `(abacus)` is under A, `(1984)` is a `Digit`, and a text of nothing else is a `Symbol` |
+| `max_variable` | which characters those are; nothing under `NonIgnorable`. With `Currency`, `$5` is a `Digit` |
+| `reorder` | the headings move with their script; what it puts after a script, the digits too, is not under that script's last letter |
+| `numeric` | sorts only: a number is a `Digit` either way |
+| `strength` | sorts only: headings are told apart by base letter at every strength |
+| `case_level`, `case_first`, `backwards_secondary` | sort only, within a heading |
+
+None adds or drops a heading of a CLDR locale.
+
+**Headings and the sorted order.** Sorted by the index's `collation`, the texts of a heading stand
+together, in the order of `labels()`, whatever the options. Two kinds of index can't keep to that,
+with options or without, and there a program gathers the texts by heading instead of starting one where
+the group changes:
+
+- Pinyin (`zh`): 北京 and Beijing are both under B, and all of Han sorts before all of Latin (after it,
+  under `no_reordering()`), so a heading has a run of each.
+- A label CLDR lists that sorts as two letters. Maltese IE lies within I: idea, then ieqaf under IE, then
+  izda under I again. Khmer ឪ, Southern Sami Æ in Norway and Church Slavic Ѿ do the same.
+
 It is ICU's algorithm, and its answers were compared with ICU 79.1's (CLDR 49) for 938 locale tags by
-7,864 texts. Besides those Han characters it differs in two places. Khmer ឪ sorts as ឩ and វ; it stands
-under its own heading here and under ឩ in ICU. And `hi-Latn` collates as root, by CLDR's parent
+7,864 texts. Besides those Han characters it differs in four places. Khmer ឪ sorts as ឩ and វ; it stands
+under its own heading here and under ឩ in ICU. `hi-Latn` collates as root, by CLDR's parent
 locales, where ICU appears to use Hindi's collation: a text that starts with a bare Devanagari sign is
-grouped differently. Left out of ICU's class are the limit of 99 labels, which would drop
-most radicals; the underflow, inflow and overflow labels, for which `Digit`, `Symbol` and `Other` say more;
-adding a second locale's labels; and the list of records.
+grouped differently. With the case level on, `a` stands under A here and before it in ICU. And digits
+that a reordering puts after Latin are a `Digit` here and under Z in ICU. Left out of ICU's class are
+the limit of 99 labels, which would drop most radicals; the underflow, inflow and overflow labels, for
+which `Digit`, `Symbol` and `Other` say more; adding a second locale's labels; and the list of records.
 
 **The tag** is BCP 47 (RFC 5646 with RFC 6067's `-u-`), case-insensitive, with `_` accepted as a
 separator. It is canonicalized as CLDR does: an extlang replaces its language (`zh-yue` → `yue`),
@@ -587,7 +622,7 @@ assertions and the entry counts in the tests, and run `sysl test .`.
 
 ## Tests
 
-`sysl test .` runs 315 tests. For normalization: every line of the vendored
+`sysl test .` runs 330 tests. For normalization: every line of the vendored
 `NormalizationTest.txt` (18.0.0) with all of its invariants and every unlisted code point, random text
 checked against a reference canonical ordering, the quick check against full normalization, Hangul,
 composition exclusions, the surrogate and table boundaries, and each malformed-UTF-8 case. For the
@@ -631,7 +666,10 @@ ascending and each standing under itself (a stroke count, `12劃`, is a caption 
 up); by hand en, sv, da, de, es, hu, cs, ru, el, ja, ko, zh by pinyin, stroke, zhuyin and radical, ar,
 he, km and mt; an unknown language, malformed tags, inherited labels, empty and unweighted text,
 digits of several scripts and under `-u-kn`, punctuation, symbols and `-u-ka-shifted`, other scripts,
-decomposed text.
+decomposed text. `alphabetic_index_with`: each option at each of its values, and some together; for en,
+sv, da, ja, zh, ru and hu, texts sorted by the index's collation with each heading's together and in
+order, the two runs of a pinyin heading and the labels that split another; every locale's labels under
+all eight options at once; an irregular tag; a strength out of range.
 Script reordering by hand: each special code and script, combinations, `others`
 first, in the middle and as `Zzzz`, the groups scripts share, single scripts in a shared lead byte,
 what never moves, every error with its index, reordering under `Shifted` and `max_variable`, the

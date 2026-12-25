@@ -4,7 +4,7 @@
 // This is the block a consumer writes to reach it:
 //
 //     dependencies {
-//       unicode { git = "github.com/sysl-lang/unicode", version = "0.3.0" }
+//       unicode { git = "github.com/sysl-lang/unicode", version = "0.3.1" }
 //     }
 //
 // The coordinate names the package, `unicode`; the modules a program imports, under
@@ -22,7 +22,7 @@
 
 package {
   name    = "unicode"
-  version = "0.3.0"
+  version = "0.3.1"
 
   // The minor release it is built and tested with (0.23.3); no older compiler has built it.
   sysl = "0.23.0"
