@@ -2,7 +2,7 @@ module sh.sysl.unicode.collation
 @tests
 
 import sysl.buf.{Buf, buf}
-import sysl.text.{from_utf8, parse_int_base}
+import sysl.text.{char_from_u32, from_utf8, parse_int_base, str_builder}
 import sh.sysl.unicode.normalization.nfd_code_points
 import sh.sysl.unicode.collation.cldrkeys.*
 
@@ -461,6 +461,126 @@ a_backwards_secondary_is_reversed_within_each_merged_field()
         // Two separators: three fields, each reversed on its own.
         orders("a\u{FFFE}\u{E0}\u{FFFE}a", "a\u{FFFE}a\u{FFFE}\u{E0}", fr, 1)
 
+/** The options of a root with `backwards_secondary` and `numeric` both on. */
+private french_numeric(root: Root) -> CollationOptions
+    var o = if root == Ducet then collation_options() else cldr_options()
+    o.backwards_secondary = true
+    o.numeric = true
+    o
+
+/** The level 2 units of a root key: those between its first separator and its second. */
+private second_level(s: string, opts: CollationOptions) -> Buf[u32]
+    val out = buf[u32]()
+    var level = 1
+    for u in units(s, opts)
+        if u == 0 then level += 1 elif level == 2 then out.push(u)
+    out
+
+private digits(n: int) -> string
+    var sb = str_builder()
+    for _ in 0..<n do sb.push("7")
+    sb.finish()
+
+@test
+a_number_does_not_divide_a_backwards_secondary()
+    for root in [Ducet, Cldr]
+        val o = french_numeric(root)
+        // ICU 79.1's answers for `en-u-kb-kn`: the last accent decides, numbers or none between.
+        orders("\u{E9}1e", "e1\u{E9}", o, -1)
+        orders("\u{E9}12e", "e12\u{E9}", o, -1)
+        orders("\u{E9}1e2e", "e1\u{E9}2e", o, -1)
+        orders("e1\u{E9}2e", "e1e2\u{E9}", o, -1)
+        orders("\u{E9}1e2\u{E9}", "e1\u{E9}2\u{E9}", o, -1)
+        // An accent on a digit weighs in its place too.
+        orders("1\u{301}e2", "1e2\u{301}", o, -1)
+        orders("\u{E9}1", "e1\u{301}", o, -1)
+        // Leading zeros and a digit's script still make no difference.
+        orders("\u{E9}01e", "\u{E9}\u{661}e", o, 0)
+        orders("\u{E9}001e", "e\u{661}\u{E9}", o, -1)
+        // A number's value outranks every accent.
+        orders("e9\u{E9}", "\u{E9}10e", o, -1)
+
+@test
+a_number_beside_a_merge_separator_leaves_the_fields_whole()
+    for root in [Ducet, Cldr]
+        val o = french_numeric(root)
+        // Within a field the last accent decides; an earlier field outranks a later one.
+        orders("\u{E9}1e\u{FFFE}\u{E9}", "e1\u{E9}\u{FFFE}e", o, -1)
+        orders("e\u{FFFE}\u{E9}1e", "e\u{FFFE}e1\u{E9}", o, -1)
+        orders("\u{E9}1\u{FFFE}e", "e1\u{FFFE}\u{E9}", o, 1)
+        orders("\u{E9}\u{FFFE}1e", "e\u{FFFE}1\u{E9}", o, 1)
+        orders("\u{E9}1\u{FFFE}1e", "e1\u{FFFE}1\u{E9}", o, 1)
+        // Only the separator writes a unit of its own: a number is zero, count and digits.
+        assert(second_level("1\u{FFFE}12", o) == units_of([0x20u32, 0x20, 0x20, 1, 0x20, 0x20, 0x20, 0x20]))
+        assert(second_level("\u{FFFE}1\u{FFFE}", o) == units_of([1u32, 0x20, 0x20, 0x20, 1]))
+
+@test
+a_number_of_any_length_does_not_divide_a_backwards_secondary()
+    // The merge separator's primary is 0x200, 512; a count stops growing at 0xFFFE.
+    for n in [1, 2, 9, 254, 255, 256, 511, 512, 513, 1000, 0xFFFE, 0x10001]
+        val d = digits(n)
+        for root in [Ducet, Cldr]
+            for alternate in [NonIgnorable, Shifted]
+                var o = french_numeric(root)
+                o.alternate = alternate
+                orders("\u{E9}" + d + "e", "e" + d + "\u{E9}", o, -1)
+                orders("\u{E9}" + d + "e\u{FFFE}\u{E9}", "e" + d + "\u{E9}\u{FFFE}e", o, -1)
+
+@test
+a_number_does_not_divide_a_backwards_secondary_under_the_other_options()
+    val sets = buf[CollationOptions]()
+    for root in [Ducet, Cldr]
+        for alternate in [NonIgnorable, Shifted, Blanked, ShiftTrimmed]
+            for strength in [2u8, 3, 4, Identical]
+                for case_first in [Off, Upper, Lower]
+                    var o = french_numeric(root)
+                    o.alternate = alternate
+                    o.strength = strength
+                    o.case_first = case_first
+                    o.case_level = case_first != Off
+                    sets.push(o)
+    var moved = french_numeric(Cldr)
+    moved.reorder = reordering(["punct", "Latn", "digit"]).unwrap()
+    sets.push(moved)
+    for o in sets
+        orders("\u{E9}1e", "e1\u{E9}", o, -1)
+        orders("\u{C9}1e", "E1\u{E9}", o, -1)
+        orders("\u{E9}1e\u{FFFE}\u{E9}", "e1\u{E9}\u{FFFE}e", o, -1)
+        orders("\u{E9} 1 e", "e 1 \u{E9}", o, -1)
+    // Level 1 alone sees no accent.
+    var one_level = french_numeric(Cldr)
+    one_level.strength = 1
+    orders("\u{E9}1e", "e1\u{E9}", one_level, 0)
+
+@test
+a_backwards_secondary_is_the_forward_one_reversed_field_by_field()
+    val alpha = code_points("eE\u{E9}\u{E8}120\u{663}\u{FF17}-\u{301}\u{4E00}\u{B2}")
+    var seed = 4711u64
+    for round in 0..<2000
+        val fields = buf[string]()
+        for _ in 0..<2
+            var sb = str_builder()
+            seed = step(seed)
+            for _ in 0..<seed % 7
+                seed = step(seed)
+                sb.push_char(char_from_u32(alpha[usize(seed % u64(alpha.len()))]).unwrap())
+            fields.push(sb.finish())
+        for root in [Ducet, Cldr]
+            for alternate in [NonIgnorable, Shifted]
+                var back = french_numeric(root)
+                back.alternate = alternate
+                var forward = back
+                forward.backwards_secondary = false
+                val want = buf[u32]()
+                for k in 0..<2
+                    if k > 0 then want.push(1)
+                    val level = second_level(fields[k], forward)
+                    var i = level.len()
+                    while i > 0
+                        i -= 1
+                        want.push(level[i])
+                assert(second_level(fields[0] + "\u{FFFE}" + fields[1], back) == want)
+
 @test
 the_cldr_root_keeps_symbols_non_variable()
     var sh = cldr_options()
@@ -597,6 +717,7 @@ incremental_comparison_agrees_with_sort_keys_on_adversarial_text()
     d.strength = Identical
     d.numeric = true
     optsets.push(d)
+    optsets.push(french_numeric(Cldr))
 
     var seed = 12345u64
     var equal = 0

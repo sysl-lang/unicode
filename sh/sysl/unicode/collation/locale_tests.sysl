@@ -431,6 +431,19 @@ case_first_ranks_are_icus()
     assert_eq(at("en-u-kc", 2, "a\u{301}", "A\u{301}"), -1)
 
 @test
+numbers_leave_a_backwards_secondary_whole_as_icus_do()
+    // ICU 79.1's order under each tag: the last accent decides, whatever numbers stand between.
+    for tag in ["en-u-kb-kn", "fr-CA-u-kn", "en-u-ka-shifted-kb-kn-ks-level4", "en-u-kb-kc-kf-upper-kn", "en-u-kb-kn-ks-identic",
+            "en-u-kb-kn-kr-latn-digit", "da-u-kb-kn", "th-u-kb-kn"]
+        assert(ascending(tag, ["e1e", "\u{E9}1e", "e1\u{E9}", "\u{E9}1\u{E9}", "\u{E9}2e", "e2\u{E9}", "\u{E9}10e"]), tag)
+        assert(ascending(tag, ["\u{E9}1e\u{FFFE}\u{E9}", "e1\u{E9}\u{FFFE}e"]), tag)
+        val c = coll(tag)
+        assert_eq(compare_keys(c.sort_key("\u{E9}1e").view(), c.sort_key("e1\u{E9}").view()), -1, tag)
+    // Without either keyword the order is what it was.
+    assert(ascending("en-u-kn", ["e1\u{E9}", "\u{E9}1e"]))
+    assert(ascending("en-u-kb", ["\u{E9}1e", "e1\u{E9}"]))
+
+@test
 the_first_occurrence_of_a_key_wins()
     assert(!coll("en-u-kn-false-kn-true").options.numeric)
     assert_eq(source("de-u-co-phonebk-co-search"), "de/phonebook")

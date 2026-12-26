@@ -254,8 +254,12 @@ private compare_identical(a: Buf[u32], b: Buf[u32]) -> int
 
     if a.len() == b.len() then 0 else if a.len() < b.len() then -1 else 1
 
-/** Whether a weighed element's primary is the merge separator's (or one below it). */
-private is_separator_primary(p: u32) -> bool = p != 0 && (p >> 16) <= MergeSeparatorPrimary
+/** Whether an unweighed element is the merge separator's, by its primary (that one or one below it).
+ * A numeric run's digit count is a number, not a weight of the root order, and never is.
+ */
+private is_separator(ce: u128) -> bool
+    val p = wide_primary(ce)
+    p != 0 && (p >> 16) <= MergeSeparatorPrimary && (ce & FixedPrimary) == 0
 
 /** One level's weight of a weighed element: `w1 | w2 << 32 | w3 << 64 | wc << 88 | w4 << 96`. */
 private level_of(w: u128, level: u8) -> u32 = level match
@@ -274,6 +278,8 @@ private struct CeCursor
     pending: Buf[u128]
     next_pending: usize
     after_variable: bool
+    /** Whether the element `next` answered last is the merge separator's. */
+    at_separator: bool
     w: Weigher
 
     /** The next weighed element with any non-zero weight, or 0 at the end. */
@@ -283,10 +289,13 @@ private struct CeCursor
                 if !self.fill() then return 0
                 continue
 
-            val w = self.weigh(self.pending[self.next_pending])
+            val ce = self.pending[self.next_pending]
+            val w = self.weigh(ce)
             self.next_pending += 1
 
-            if w != 0 then return w
+            if w != 0
+                self.at_separator = is_separator(ce)
+                return w
 
     /** Variable weighting (UTS #10 §4) and the case options applied to one element. */
     private weigh(*self, ce: u128) -> u128
@@ -507,7 +516,7 @@ private struct CeCursor
 private cursor(nfd: Buf[u32], w: Weigher) -> CeCursor
     val text = buf[u32]()
     text.extend(nfd.view())
-    CeCursor(text, 0, buf[u128](), 0, false, w)
+    CeCursor(text, 0, buf[u128](), 0, false, false, w)
 
 /** The unweighed wide elements of an NFD sequence, as the weigher's mappings give them. */
 private[collation] raw_elements(nfd: Buf[u32], w: Weigher) -> Buf[u128]
@@ -544,7 +553,7 @@ private level_weights(nfd: Buf[u32], level: u8, w: Weigher) -> Buf[u32]
         if x == 0 then break
         val v = level_of(x, level)
 
-        if backwards && is_separator_primary(level_of(x, 1))
+        if backwards && cur.at_separator
             reverse_range(out, segment, out.len())
             out.push(MergeSeparatorSecondary)
             segment = out.len()

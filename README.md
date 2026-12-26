@@ -304,9 +304,11 @@ script order away; `reordering(["default"])` restores it over a `-u-kr-` in the 
 also serves a tag that can't take a keyword, such as the irregular `no-bok`.
 
 ```sysl
+import sh.sysl.unicode.collation.{collator_with, locale_options}
+
 var o = locale_options()
 o.numeric = Some(true)
-collator_with("da", o)        // Danish, upper case first and å last as ever, with 9 before 10
+val da = collator_with("da", o).unwrap()   // Danish, upper case first and å last as ever, with 9 before 10
 ```
 
 **Index headings.** The labels are CLDR's index characters for the locale, sorted by its collation;
@@ -335,6 +337,8 @@ characters stand under their pinyin letter or bopomofo here and at the end of th
 entries are sorted in. With `alternate` set to `Shifted`, `(abacus)` sorts among the A words and stands under A:
 
 ```sysl
+import sh.sysl.unicode.collation.{Shifted, alphabetic_index_with, locale_options}
+
 var o = locale_options()
 o.alternate = Some(Shifted)
 val index = alphabetic_index_with("en", o).unwrap()
@@ -459,7 +463,8 @@ orders the same but carries the mapped weights.
 **U+FFFE, the merge separator**, has the lowest primary of either root (`0x0200` on the CLDR root), so a string of fields joined by
 it sorts field by field: any difference in an earlier field outranks every difference in a later one,
 at every level. A backwards level 2 is reversed within each field, the separator weighing below every
-secondary weight there; at the identical level it sorts below every code point, U+0000 included.
+secondary weight there (UTS #10 §3.8.1). Nothing else divides that level, a number under `numeric`
+included. At the identical level the separator sorts below every code point, U+0000 included.
 
 Each element has a case — lower (or uncased), mixed, or upper. A root element's is its upper bit:
 on the CLDR root the case bits FractionalUCA gives it (the root has no mixed case), on the DUCET
@@ -515,7 +520,8 @@ Naming a group twice (`Hira Kana`, `others` twice) is `DuplicateCode`, `default`
 **Stability.** A key depends on the options and on the pinned versions above, nothing else. Keys
 are stable across releases of this package for as long as `ducet_version` is unchanged; a release that
 moves to a new Unicode version changes keys, says so in its notes, and stored keys (an index) must be
-rebuilt. Keys made with different options are not comparable with each other.
+rebuilt. So does one that corrects an order: 0.3.1 changed the keys made with `backwards_secondary` and
+`numeric` together, and no others. Keys made with different options are not comparable with each other.
 
 ### The CLDR root's weights
 
@@ -622,7 +628,7 @@ assertions and the entry counts in the tests, and run `sysl test .`.
 
 ## Tests
 
-`sysl test .` runs 330 tests. For normalization: every line of the vendored
+`sysl test .` runs 336 tests. For normalization: every line of the vendored
 `NormalizationTest.txt` (18.0.0) with all of its invariants and every unlisted code point, random text
 checked against a reference canonical ordering, the quick check against full normalization, Hangul,
 composition exclusions, the surrogate and table boundaries, and each malformed-UTF-8 case. For the
@@ -684,8 +690,10 @@ contexts, its U+FFFE, U+FFFD and U+FFFF; numeric ordering over Nd digits of ever
 over superscripts), the identical level and its key, every NFD
 contraction weighed as its entry, contiguous, discontiguous and blocked contractions, Hangul,
 implicit weights at the range edges, each strength, alternate and option, and 3,000 random pairs over
-an adversarial alphabet with the incremental comparison checked against the keys under six option
-sets, one of them the CLDR root at the identical level. 
+an adversarial alphabet with the incremental comparison checked against the keys under seven option
+sets, one of them the CLDR root at the identical level. For `backwards_secondary` with `numeric`:
+numbers of 1 to 65,537 digits, several to a text and beside U+FFFE, under every other option, and
+level 2 of 2,000 random texts checked to be the forward one reversed field by field.
 For the character properties, the vendored UCD files are the oracle, read by a parser of the tests' own: every
 code point from 0 to 10FFFF has the value its file lists, or the one its `@missing` lines give; every
 code point's whole set of binary properties is the files'; and the names of `PropertyValueAliases.txt`
