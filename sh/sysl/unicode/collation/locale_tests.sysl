@@ -2,6 +2,7 @@ module sh.sysl.unicode.collation
 @tests
 
 import sysl.buf.{Buf, buf}
+import sysl.text.str_builder
 import sysl.time.monotonic
 import sh.sysl.unicode.collation.locales.*
 
@@ -442,6 +443,24 @@ numbers_leave_a_backwards_secondary_whole_as_icus_do()
     // Without either keyword the order is what it was.
     assert(ascending("en-u-kn", ["e1\u{E9}", "\u{E9}1e"]))
     assert(ascending("en-u-kb", ["\u{E9}1e", "e1\u{E9}"]))
+
+@test
+a_number_of_513_digits_keeps_its_length_under_shifted()
+    var nines = str_builder()
+    var ones = str_builder()
+    for _ in 0..<513 do nines.push("9")
+    for _ in 0..<514 do ones.push("1")
+    val a = nines.finish()
+    val b = ones.finish()
+    // Thai's own collation is shifted, and it and Danish write tailored keys.
+    for tag in ["en-u-ka-shifted-kn", "th-u-kn", "da-u-ka-shifted-kn-kv-currency", "en-u-ka-shifted-kb-kn-ks-level4"]
+        assert(ascending(tag, ["9", a, b]), tag)
+        val c = coll(tag)
+        assert_eq(compare_keys(c.sort_key(a).view(), c.sort_key(b).view()), -1, tag)
+        val is_digit = alphabetic_index(tag).unwrap().group(a) match
+            Digit -> true
+            _ -> false
+        assert(is_digit, tag)
 
 @test
 the_first_occurrence_of_a_key_wins()

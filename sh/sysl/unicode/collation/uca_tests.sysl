@@ -476,9 +476,9 @@ private second_level(s: string, opts: CollationOptions) -> Buf[u32]
         if u == 0 then level += 1 elif level == 2 then out.push(u)
     out
 
-private digits(n: int) -> string
+private repeated(d: string, n: int) -> string
     var sb = str_builder()
-    for _ in 0..<n do sb.push("7")
+    for _ in 0..<n do sb.push(d)
     sb.finish()
 
 @test
@@ -518,7 +518,7 @@ a_number_beside_a_merge_separator_leaves_the_fields_whole()
 a_number_of_any_length_does_not_divide_a_backwards_secondary()
     // The merge separator's primary is 0x200, 512; a count stops growing at 0xFFFE.
     for n in [1, 2, 9, 254, 255, 256, 511, 512, 513, 1000, 0xFFFE, 0x10001]
-        val d = digits(n)
+        val d = repeated("7", n)
         for root in [Ducet, Cldr]
             for alternate in [NonIgnorable, Shifted]
                 var o = french_numeric(root)
@@ -580,6 +580,80 @@ a_backwards_secondary_is_the_forward_one_reversed_field_by_field()
                         i -= 1
                         want.push(level[i])
                 assert(second_level(fields[0] + "\u{FFFE}" + fields[1], back) == want)
+
+@test
+a_digit_count_is_never_a_variable_weight()
+    // The variable primaries run from 0x201, 513, to 0x4E6 (1254) on the CLDR root and to 0x221F
+    // (8735) on the DUCET.
+    for n in [1, 512, 513, 514, 700, 1254, 1255, 8735, 8736]
+        val nines = repeated("9", n)
+        val ones = repeated("1", n + 1)
+        for root in [Ducet, Cldr]
+            for max_variable in [Default, Space, Currency]
+                var plain = if root == Ducet then collation_options() else cldr_options()
+                plain.numeric = true
+                plain.max_variable = max_variable
+                orders(nines, ones, plain, -1)
+                for alternate in [Shifted, Blanked, ShiftTrimmed]
+                    var o = plain
+                    o.alternate = alternate
+                    // The longer number is the greater, and no digit is variable: the keys are those
+                    // of `NonIgnorable`.
+                    orders(nines, ones, o, -1)
+                    assert_eq(sort_key(nines, o).view(), sort_key(nines, plain).view())
+
+@test
+a_long_number_keeps_its_digit_count_under_the_other_options()
+    val nines = repeated("9", 600)
+    val ones = repeated("1", 601)
+    for root in [Ducet, Cldr]
+        for alternate in [Shifted, Blanked, ShiftTrimmed]
+            for strength in [1u8, 2, 3, 4, Identical]
+                for backwards in [false, true]
+                    var o = if root == Ducet then collation_options() else cldr_options()
+                    o.numeric = true
+                    o.alternate = alternate
+                    o.strength = strength
+                    o.backwards_secondary = backwards
+                    o.case_level = backwards
+                    orders(nines, ones, o, -1)
+                    orders("a" + nines + "z", "a" + ones, o, -1)
+                    orders("a-" + nines, "a" + ones, o, -1)
+                    orders(nines + "\u{FFFE}b", ones + "\u{FFFE}a", o, -1)
+                    orders("5 " + nines, "5 " + ones, o, -1)
+                    orders("0" + nines, ones, o, -1)
+    for codes in [["punct", "Latn"], ["Latn", "digit"]]
+        var o = cldr_options()
+        o.numeric = true
+        o.alternate = Shifted
+        o.reorder = reordering(codes).unwrap()
+        orders(nines, ones, o, -1)
+        orders("a" + nines, "a" + ones, o, -1)
+
+@test
+a_digit_count_has_one_quaternary_at_every_length()
+    for root in [Ducet, Cldr]
+        for n in [1, 5, 512, 513, 600, 1255]
+            var o = if root == Ducet then collation_options() else cldr_options()
+            o.numeric = true
+            o.alternate = Shifted
+            o.strength = 4
+            val u = units(repeated("7", n), o)
+            // Level 4 is the key's end: the zero, the count, each digit.
+            val at = u.len() - usize(n) - 2
+            assert_eq(u[at - 1], 0u32)
+            assert_eq(u[at], 0xFFFFu32)
+            assert_eq(u[at + 1], 1u32)
+            for i in at + 2..<u.len() do assert_eq(u[i], 0xFFFFu32)
+
+@test
+a_digit_count_in_a_tailored_string_is_never_a_variable_weight()
+    val nines = repeated("9", 600)
+    val c = tailor("[numericOrdering on][alternate shifted]&" + nines + "<<x", Cldr).unwrap()
+    // x is a secondary variant of the number, so it lies between it and any longer one.
+    for (a, b) in [(nines, "x"), ("x", repeated("1", 601)), (nines, repeated("1", 601)), (repeated("9", 599), "x")]
+        assert_eq(c.compare(a, b), -1)
+        assert_eq(compare_keys(c.sort_key(a).view(), c.sort_key(b).view()), -1)
 
 @test
 the_cldr_root_keeps_symbols_non_variable()

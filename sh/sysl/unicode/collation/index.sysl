@@ -72,15 +72,15 @@ struct AlphabeticIndex
 
         group_without_heading(cps, self.primary)
 
-/** Whether level 1 has a weight for an element with the wide primary `p`, or passes over it. */
-private has_weight(p: u32, w: Weigher) -> bool =
-    p != 0 && (w.opts.alternate == NonIgnorable || p > w.variable_top || (p >> 16) < w.tables.variable_low)
+/** Whether level 1 has a weight for an unweighed element, or passes over it. */
+private has_weight(ce: u128, w: Weigher) -> bool =
+    wide_primary(ce) != 0 && (w.opts.alternate == NonIgnorable || !w.is_variable(ce))
 
 /** The kind of a text that has no heading, by its first primary weight. */
 private group_without_heading(cps: Buf[u32], w: Weigher) -> IndexGroup
     for ce in raw_elements(nfd_of(cps), w)
+        if !has_weight(ce, w) then continue
         val p = wide_primary(ce)
-        if !has_weight(p, w) then continue
 
         // The reorder groups are in ascending order: the last that starts at or below the primary.
         var kind = GroupSpace
@@ -125,7 +125,7 @@ private has_multiple_primaries(s: string, w: Weigher) -> bool
     var n = 0
     for ce in raw_elements(nfd_of(code_points(s)), w)
         // The second element of an implicit weight has a primary and nothing else.
-        if wide_secondary(ce) != 0 && has_weight(wide_primary(ce), w) then n += 1
+        if wide_secondary(ce) != 0 && has_weight(ce, w) then n += 1
     n > 1
 
 /** What a label from a Chinese tailoring reads as: `12劃` for U+FDD0 U+280C, else the text itself. */

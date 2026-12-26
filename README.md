@@ -482,7 +482,8 @@ mixed, upper as 1, 2, 3 (`t + 0x4000`), so the upper-case tertiary ignorables ke
 CLDR defines it; superscripts and circled digits are not digits — with an element carrying the
 primary of zero, one whose primary is the count of significant digits, and each significant digit as
 the primary of the ASCII digit of its value, all with the common secondary and tertiary weights:
-leading zeros and a digit's script make no difference below the identical level.
+leading zeros and a digit's script make no difference below the identical level. The count is a number
+and not a weight of the root: no option takes it for a variable element or for U+FFFE, or moves it.
 
 A `Collation` that tailored anything writes each weight of levels 1–4 as two units, the root weight
 and then the sub-weight; the case level and the identical level stay one unit each. A collation from
@@ -521,7 +522,8 @@ Naming a group twice (`Hira Kana`, `others` twice) is `DuplicateCode`, `default`
 are stable across releases of this package for as long as `ducet_version` is unchanged; a release that
 moves to a new Unicode version changes keys, says so in its notes, and stored keys (an index) must be
 rebuilt. So does one that corrects an order: 0.3.1 changed the keys made with `backwards_secondary` and
-`numeric` together, and no others. Keys made with different options are not comparable with each other.
+`numeric` together, those of a number of 513 or more digits under `numeric` with an `alternate` other
+than `NonIgnorable`, and no others. Keys made with different options are not comparable with each other.
 
 ### The CLDR root's weights
 
@@ -628,7 +630,7 @@ assertions and the entry counts in the tests, and run `sysl test .`.
 
 ## Tests
 
-`sysl test .` runs 336 tests. For normalization: every line of the vendored
+`sysl test .` runs 341 tests. For normalization: every line of the vendored
 `NormalizationTest.txt` (18.0.0) with all of its invariants and every unlisted code point, random text
 checked against a reference canonical ordering, the quick check against full normalization, Hangul,
 composition exclusions, the surrogate and table boundaries, and each malformed-UTF-8 case. For the
@@ -693,7 +695,8 @@ implicit weights at the range edges, each strength, alternate and option, and 3,
 an adversarial alphabet with the incremental comparison checked against the keys under seven option
 sets, one of them the CLDR root at the identical level. For `backwards_secondary` with `numeric`:
 numbers of 1 to 65,537 digits, several to a text and beside U+FFFE, under every other option, and
-level 2 of 2,000 random texts checked to be the forward one reversed field by field.
+level 2 of 2,000 random texts checked to be the forward one reversed field by field. A number's digit
+count at each edge of the variable primaries, under every `alternate`, `max_variable` and strength.
 For the character properties, the vendored UCD files are the oracle, read by a parser of the tests' own: every
 code point from 0 to 10FFFF has the value its file lists, or the one its `@missing` lines give; every
 code point's whole set of binary properties is the files'; and the names of `PropertyValueAliases.txt`
